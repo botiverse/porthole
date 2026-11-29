@@ -4,6 +4,26 @@
 section); the reasons for every change are in [docs/DECISIONS.md](docs/DECISIONS.md), by the
 P-numbers below.
 
+## 0.23.1
+
+- **Skip drawing annotation marks on hidden elements** (#176). `draw()` in `ANNOTATE_RUNTIME` now
+  gates markers, outlines, native `CSS.highlights` ranges, and held/picked selection outlines on
+  `Element.prototype.checkVisibility({ visibilityProperty: true, opacityProperty: true })`
+  (captured before page content runs, with a `getComputedStyle` fallback preserving CSS
+  `visibility` inheritance/overrides and `display: none` / `opacity: 0` ancestor hiding). Marks
+  anchored inside inactive stacked slides or hidden panels stay `attached` rather than orphaned,
+  while never painting over the active slide. The shell's `MutationObserver` now observes
+  `attributes: true` (routing attribute-only mutations directly to coalesced `redraw()` without
+  re-indexing text, skipping Porthole's own layer and highlight stylesheet) alongside capture-phase
+  `transitionend`, `transitioncancel`, `animationend`, `change`, and `hashchange` listeners.
+- **Refuse Unicode line and paragraph separators in file paths and asset names** (#175). File path
+  and asset name validation now rejects U+2028 (Line Separator) and U+2029 (Paragraph Separator)
+  alongside existing control-character checks.
+- **For a host:** no host API or wire change; upgrade your content server alongside
+  `@botiverse/porthole` so frames run the updated annotation runtime. `ANNOTATE_RUNTIME` changed
+  (its pinned hash, P145), while `shell`, `find`, `use`, and `legacy` are unchanged. No isolation
+  wall, CSP, sandbox flag, or gate changes.
+
 ## 0.23.0
 
 - **Default non-selectable controls** (P160). Buttons and sliders (`button`, `input[type="range" i]`,
