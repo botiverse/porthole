@@ -643,8 +643,12 @@ const RUNTIME_V0_16_0 = {
   // reader is in the page, and the host may ask it (P155). 0.18.0–0.21.0's was
   // 'sha256-HjgCD7pOdmrsiCS7nqbqoG5+Qm9WhmnLOfpmRUOCCYI=': since, text highlights paint via the
   // CSS Custom Highlight API and the annotation layer uses document-coordinate position:absolute
-  // instead of a fixed scroll-timeline overlay (P159). `use` and `legacy` are 0.15.0's.
-  annotate: "'sha256-JGtLSvHHA6Jj2S0nYQMokrLVnEgHNZqt8FTdZjr/1B8='",
+  // instead of a fixed scroll-timeline overlay (P159). 0.22.0–0.23.0's was
+  // 'sha256-JGtLSvHHA6Jj2S0nYQMokrLVnEgHNZqt8FTdZjr/1B8=': since, draw() skips marks and held
+  // highlights whose targets are hidden (display:none, visibility:hidden/collapse, opacity:0)
+  // and redraws on attribute/transition/animation/form/hash changes so stacked slides never bleed
+  // marks across inactive layers. `use` and `legacy` are 0.15.0's.
+  annotate: "'sha256-g8UXC7LrfZ/5vQ/u4s04F9dxx5vJEl9+GrVPM79aTXo='",
   find: "'sha256-NLUoejPE1efWJqyM2IR5DwbU0vnNoDzlwPhNpx4TOMA='",
   use: "'sha256-TJx7YF/WvrHHkz8iTPfUfH6GNUEgES6O+0+igLRmyPQ='",
   legacy: "'sha256-ZEVJsezqV7n+Ho0m7Y92NYxAZqf8ynKq/rDdXrJUKp0='",

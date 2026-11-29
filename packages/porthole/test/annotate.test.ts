@@ -3179,3 +3179,189 @@ describe("native text highlights and document-coordinate annotation layer (P159)
     expect(ANNOTATE_RUNTIME).toContain("flashMidUntil = started + 900;");
   });
 });
+
+describe("hidden-element visibility gating for stacked slides and overlays", () => {
+  test("captures Element.prototype.checkVisibility before content runs and gates drawn marks and held highlights", () => {
+    const handler = ANNOTATE_RUNTIME.indexOf('window.addEventListener("message"');
+    const captured = ANNOTATE_RUNTIME.indexOf(
+      'const checkVisibility = typeof Element.prototype.checkVisibility === "function" ? Element.prototype.checkVisibility : null;',
+    );
+    expect(captured).toBeGreaterThan(-1);
+    expect(captured).toBeLessThan(handler);
+    expect(ANNOTATE_RUNTIME).toContain(
+      "checkVisibility.call(el, { visibilityProperty: true, opacityProperty: true })",
+    );
+    expect(ANNOTATE_RUNTIME).toContain("if (mark.found === null || !isFoundVisible(mark.found)) {");
+    expect(ANNOTATE_RUNTIME).toContain("if (lit !== null && isFoundVisible(lit)) {");
+  });
+
+  test("observes attribute mutations and transition/animation/form/hash changes to redraw without re-anchoring", () => {
+    expect(ANNOTATE_RUNTIME).toContain(
+      ".observe(document, { childList: true, subtree: true, characterData: true, attributes: true });",
+    );
+    expect(ANNOTATE_RUNTIME).toContain('if (record.type === "attributes") {');
+    for (const event of ["transitionend", "transitioncancel", "animationend", "change"]) {
+      expect(ANNOTATE_RUNTIME).toContain(
+        `document.addEventListener("${event}", redrawIfShowing, true);`,
+      );
+    }
+    expect(ANNOTATE_RUNTIME).toContain('window.addEventListener("hashchange", redrawIfShowing);');
+  });
+
+  test("runtime skips drawing marks on hidden elements, keeps them attached, and redraws on attribute and transition changes", async () => {
+    type FakeStyle = { display?: string; visibility?: string; opacity?: string };
+    type FakeElement = {
+      nodeType: 1;
+      isConnected: boolean;
+      parentElement: FakeElement | null;
+      style: FakeStyle;
+      visibleViaNative?: boolean;
+    };
+
+    const runVisibilityCheck = (opts: { nativeCheckVisibility: boolean }) => {
+      const styleMap = new Map<FakeElement, FakeStyle>();
+      const checkCalls: Array<{ el: FakeElement; options: unknown }> = [];
+      const windowObj = {
+        getComputedStyle: (el: FakeElement) => styleMap.get(el) ?? {},
+      };
+      const parentElementGetter = function (this: FakeElement): FakeElement | null {
+        return this.parentElement;
+      };
+      const readOf = (getter: (() => unknown) | null, target: unknown, prop: string) =>
+        getter === null
+          ? (target as Record<string, unknown>)[prop]
+          : Reflect.apply(getter, target, []);
+
+      const start = ANNOTATE_RUNTIME.indexOf("const isElementVisible = (el) => {");
+      const end = ANNOTATE_RUNTIME.indexOf("// How far the document is scrolled", start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const snippet = ANNOTATE_RUNTIME.slice(start, end);
+
+      const checkVisibility = opts.nativeCheckVisibility
+        ? function (this: FakeElement, options: unknown) {
+            checkCalls.push({ el: this, options });
+            return this.visibleViaNative !== false;
+          }
+        : null;
+
+      const evaluate = runInNewContext(
+        `(function(checkVisibility, styleOf, window, parentElementOf, readOf) {
+          ${snippet}
+          return { isElementVisible, isFoundVisible };
+        })`,
+      ) as (
+        cv: unknown,
+        so: unknown,
+        win: unknown,
+        pe: unknown,
+        ro: unknown,
+      ) => {
+        isElementVisible: (el: FakeElement | null) => boolean;
+        isFoundVisible: (found: unknown) => boolean;
+      };
+
+      const api = evaluate(
+        checkVisibility,
+        windowObj.getComputedStyle,
+        windowObj,
+        parentElementGetter,
+        readOf,
+      );
+      const makeEl = (
+        style: FakeStyle,
+        parentElement: FakeElement | null = null,
+        visibleViaNative = true,
+      ): FakeElement => {
+        const el: FakeElement = {
+          nodeType: 1,
+          isConnected: true,
+          parentElement,
+          style,
+          visibleViaNative,
+        };
+        styleMap.set(el, style);
+        return el;
+      };
+      return { api, makeEl, checkCalls };
+    };
+
+    // 1. Native checkVisibility path passes { visibilityProperty: true, opacityProperty: true }.
+    const native = runVisibilityCheck({ nativeCheckVisibility: true });
+    const visibleSlide = native.makeEl({ visibility: "visible", opacity: "1" }, null, true);
+    const hiddenSlide = native.makeEl({ visibility: "hidden", opacity: "0" }, null, false);
+    expect(native.api.isElementVisible(visibleSlide)).toBe(true);
+    expect(native.api.isElementVisible(hiddenSlide)).toBe(false);
+    expect(native.checkCalls).toEqual([
+      { el: visibleSlide, options: { visibilityProperty: true, opacityProperty: true } },
+      { el: hiddenSlide, options: { visibilityProperty: true, opacityProperty: true } },
+    ]);
+
+    // 2. Fallback getComputedStyle path handles visibility inheritance/override, opacity:0, display:none, and disconnected nodes.
+    const fb = runVisibilityCheck({ nativeCheckVisibility: false });
+    const deck = fb.makeEl({ display: "block", opacity: "1", visibility: "visible" });
+    const inactiveOpacitySlide = fb.makeEl(
+      { display: "block", opacity: "0", visibility: "visible" },
+      deck,
+    );
+    const inactiveOpacityChild = fb.makeEl(
+      { display: "block", opacity: "1", visibility: "visible" },
+      inactiveOpacitySlide,
+    );
+    expect(fb.api.isElementVisible(inactiveOpacityChild), "opacity:0 ancestor hides subtree").toBe(
+      false,
+    );
+
+    const displayNoneSlide = fb.makeEl(
+      { display: "none", opacity: "1", visibility: "visible" },
+      deck,
+    );
+    const displayNoneChild = fb.makeEl(
+      { display: "block", opacity: "1", visibility: "visible" },
+      displayNoneSlide,
+    );
+    expect(fb.api.isElementVisible(displayNoneChild), "display:none ancestor hides subtree").toBe(
+      false,
+    );
+
+    const visHiddenParent = fb.makeEl(
+      { display: "block", opacity: "1", visibility: "hidden" },
+      deck,
+    );
+    const visHiddenChild = fb.makeEl(
+      { display: "block", opacity: "1", visibility: "hidden" },
+      visHiddenParent,
+    );
+    const visVisibleOverrideChild = fb.makeEl(
+      { display: "block", opacity: "1", visibility: "visible" },
+      visHiddenParent,
+    );
+    expect(fb.api.isElementVisible(visHiddenChild), "visibility:hidden element is hidden").toBe(
+      false,
+    );
+    expect(
+      fb.api.isElementVisible(visVisibleOverrideChild),
+      "visibility:visible child overrides visibility:hidden parent",
+    ).toBe(true);
+
+    const disconnected = fb.makeEl({ display: "block", opacity: "1", visibility: "visible" }, deck);
+    disconnected.isConnected = false;
+    expect(fb.api.isElementVisible(disconnected)).toBe(false);
+
+    // 3. Text range visibility checks startContainer and endContainer parent elements.
+    const textNodeOnHidden = { nodeType: 3, parentElement: inactiveOpacityChild };
+    const textNodeOnVisible = { nodeType: 3, parentElement: deck };
+    expect(
+      fb.api.isFoundVisible({
+        range: { startContainer: textNodeOnHidden, endContainer: textNodeOnHidden },
+      }),
+    ).toBe(false);
+    expect(
+      fb.api.isFoundVisible({
+        range: { startContainer: textNodeOnHidden, endContainer: textNodeOnVisible },
+      }),
+    ).toBe(true);
+    expect(fb.api.isFoundVisible({ element: visHiddenChild })).toBe(false);
+    expect(fb.api.isFoundVisible({ element: deck })).toBe(true);
+  });
+});

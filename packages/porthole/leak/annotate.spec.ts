@@ -4263,3 +4263,150 @@ test("a hostile page reports a box outside its frame: the host gets it clamped t
     { id: "fell", state: "attached", rect: { x: 10, y: 0, width: 20, height: size.height } },
   ]);
 });
+
+test("marks on stacked hidden slides (opacity: 0 / visibility: hidden / display: none) stay attached but never paint over the active slide", async ({
+  page,
+}) => {
+  const DECK = `<style>
+    html, body { margin: 0; padding: 0; background: #fff; font: 16px/1.5 sans-serif; }
+    #deck { position: relative; width: 420px; height: 220px; }
+    .slide {
+      position: absolute;
+      inset: 0;
+      padding: 24px;
+      background: #fff;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 60ms linear, visibility 60ms linear;
+    }
+    .slide.active {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+    }
+    .off { display: none; }
+  </style>
+  <div id="deck">
+    <section id="s1" class="slide active">
+      <h2 id="s1-title">Slide One Heading</h2>
+      <p id="s1-body">Alpha revenue grew twelve percent.</p>
+    </section>
+    <section id="s2" class="slide">
+      <h2 id="s2-title">Slide Two Heading</h2>
+      <p id="s2-body">Beta margin stayed steady.</p>
+    </section>
+    <section id="s3" class="off">
+      <p id="s3-body">Gamma appendix note.</p>
+    </section>
+  </div>
+  <script>
+    window.showSlide = (which) => {
+      document.getElementById("s1").classList.toggle("active", which === 1);
+      document.getElementById("s2").classList.toggle("active", which === 2);
+    };
+  </script>`;
+
+  const display = await referenceHost.launch(page, { config: annotated(), content: DECK });
+  const frame = await display.frame();
+  await expect(frame.locator("#s1-title")).toBeVisible();
+
+  const m1Text = textMark("s1-text", "Alpha revenue", 1);
+  const m1El = elementMark("s1-el", "#s1-title", 2);
+  const m2Text = textMark("s2-text", "Beta margin", 1);
+  const m3Text = textMark("s3-text", "Gamma appendix", 1);
+
+  const waitSlide = (which: 1 | 2) =>
+    expect
+      .poll(() =>
+        frame.evaluate(() => {
+          const s1 = getComputedStyle(document.getElementById("s1")!);
+          const s2 = getComputedStyle(document.getElementById("s2")!);
+          return {
+            s1Op: s1.opacity,
+            s1Vis: s1.visibility,
+            s2Op: s2.opacity,
+            s2Vis: s2.visibility,
+          };
+        }),
+      )
+      .toEqual(
+        which === 1
+          ? { s1Op: "1", s1Vis: "visible", s2Op: "0", s2Vis: "hidden" }
+          : { s1Op: "0", s1Vis: "hidden", s2Op: "1", s2Vis: "visible" },
+      );
+
+  const slide1Clean = await look(page, frame, "#deck");
+  await frame.evaluate(() =>
+    (window as unknown as { showSlide: (n: number) => void }).showSlide(2),
+  );
+  await waitSlide(2);
+  const slide2Clean = await look(page, frame, "#deck");
+  await frame.evaluate(() =>
+    (window as unknown as { showSlide: (n: number) => void }).showSlide(1),
+  );
+  await waitSlide(1);
+
+  // Showing marks only on hidden slides (Slide 2 opacity:0/visibility:hidden, Slide 3 display:none)
+  // keeps them attached for the host while painting nothing onto Slide 1.
+  let count = (await reports(display)).length;
+  await display.annotate("show", [m2Text, m3Text]);
+  const hiddenOnlyAnchored = await next(display, "anchored", count);
+  expect(hiddenOnlyAnchored.results.map((r) => [r.id, r.state])).toEqual([
+    ["s2-text", "attached"],
+    ["s3-text", "attached"],
+  ]);
+  await expect
+    .poll(async () => (await look(page, frame, "#deck")).equals(slide1Clean), {
+      message: "hidden slide marks do not paint over Slide 1",
+    })
+    .toBe(true);
+
+  // Showing marks across all slides paints Slide 1's marks while keeping Slide 2 and 3 attached.
+  count = (await reports(display)).length;
+  await display.annotate("show", [m1Text, m1El, m2Text, m3Text]);
+  const allAnchored = await next(display, "anchored", count);
+  expect(allAnchored.results.map((r) => [r.id, r.state])).toEqual([
+    ["s1-text", "attached"],
+    ["s1-el", "attached"],
+    ["s2-text", "attached"],
+    ["s3-text", "attached"],
+  ]);
+  await expect
+    .poll(async () => (await look(page, frame, "#deck")).equals(slide1Clean), {
+      message: "active Slide 1 marks are painted",
+    })
+    .toBe(false);
+
+  // Show ONLY Slide 1's marks, then navigate to Slide 2 (with CSS transition).
+  // Once Slide 1 fades out to opacity:0 / visibility:hidden, Slide 1's marks must vanish completely.
+  count = (await reports(display)).length;
+  await display.annotate("show", [m1Text, m1El]);
+  await next(display, "anchored", count);
+  await expect
+    .poll(async () => (await look(page, frame, "#deck")).equals(slide1Clean), {
+      message: "Slide 1 marks visible before switching",
+    })
+    .toBe(false);
+
+  await frame.evaluate(() =>
+    (window as unknown as { showSlide: (n: number) => void }).showSlide(2),
+  );
+  await waitSlide(2);
+  await expect
+    .poll(async () => (await look(page, frame, "#deck")).equals(slide2Clean), {
+      message: "Slide 1 marks disappear after transitioning to Slide 2",
+    })
+    .toBe(true);
+
+  // Navigating back to Slide 1 restores Slide 1's marks without re-sending show().
+  await frame.evaluate(() =>
+    (window as unknown as { showSlide: (n: number) => void }).showSlide(1),
+  );
+  await waitSlide(1);
+  await expect
+    .poll(async () => (await look(page, frame, "#deck")).equals(slide1Clean), {
+      message: "Slide 1 marks return when switching back to Slide 1",
+    })
+    .toBe(false);
+});
