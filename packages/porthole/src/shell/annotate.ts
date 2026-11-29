@@ -416,6 +416,7 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
       const comparePosition = Node.prototype.compareDocumentPosition;
       const closestOf = Element.prototype.closest;
       const elementRects = Element.prototype.getClientRects;
+      const checkVisibility = typeof Element.prototype.checkVisibility === "function" ? Element.prototype.checkVisibility : null;
       const styleOf = window.getComputedStyle;
       const textContentOf = getterOf(Node.prototype, "textContent");
       const parentElementOf = getterOf(Node.prototype, "parentElement");
@@ -680,6 +681,50 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
         return null;
       };
       const rectOf = (found) => (found.range ? rangeRect.call(found.range) : elementRect.call(found.element));
+      // Whether an anchor is actually visible on screen (not hidden via display:none,
+      // visibility:hidden/collapse, or opacity:0 on an ancestor — e.g. stacked slide decks where
+      // inactive slides stay positioned at the same coordinates; #triage:#686).
+      const isElementVisible = (el) => {
+        if (!el || !el.isConnected) {
+          return false;
+        }
+        if (checkVisibility !== null) {
+          try {
+            return checkVisibility.call(el, { visibilityProperty: true, opacityProperty: true });
+          } catch (_) {}
+        }
+        // Fallback when Element.prototype.checkVisibility is unavailable: visibility is inherited
+        // (and descendants may override it back to visible), while display:none and opacity:0
+        // hide the entire subtree.
+        const ownVis = styleOf.call(window, el).visibility;
+        if (ownVis === "hidden" || ownVis === "collapse") {
+          return false;
+        }
+        for (let node = el; node !== null && node.nodeType === 1; node = readOf(parentElementOf, node, "parentElement")) {
+          const style = styleOf.call(window, node);
+          if (style.display === "none") {
+            return false;
+          }
+          const opacity = parseFloat(style.opacity);
+          if (!Number.isNaN(opacity) && opacity <= 0) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const isFoundVisible = (found) => {
+        if (found === null) {
+          return false;
+        }
+        if (found.element) {
+          return isElementVisible(found.element);
+        }
+        const startNode = found.range.startContainer;
+        const endNode = found.range.endContainer;
+        const startEl = startNode.nodeType === 1 ? startNode : readOf(parentElementOf, startNode, "parentElement");
+        const endEl = endNode.nodeType === 1 ? endNode : readOf(parentElementOf, endNode, "parentElement");
+        return isElementVisible(startEl) || (endEl !== startEl && isElementVisible(endEl));
+      };
       // How far the document is scrolled (P132): the top left of its root's box from the
       // viewport's, negated, read with the DOM's own getBoundingClientRect (taken before content
       // runs), never window.scrollY, which the content can replace. 0 - n: no -0 for a top at 0.
@@ -1397,7 +1442,7 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
         const focused = focusedMarker() !== null;
         markers = [];
         for (const mark of marks) {
-          if (mark.found === null) {
+          if (mark.found === null || !isFoundVisible(mark.found)) {
             continue;
           }
           const isActive = mark.id === active || mark.id === hot;
@@ -1500,7 +1545,7 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
           picked = null;
         }
         const lit = heldShown() ? held.found : pickShown() ? { element: picked } : null;
-        if (lit !== null) {
+        if (lit !== null && isFoundVisible(lit)) {
           if (lit.range && hasNativeHighlights) {
             hlBuckets[5].push(lit.range);
           } else {
@@ -1834,9 +1879,11 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
         }, wait);
       };
       new MutationObserver((records) => {
-        if (marks.length === 0) {
+        if (marks.length === 0 && !heldShown() && !pickShown()) {
           return;
         }
+        let structural = false;
+        let attrChanged = false;
         for (const record of records) {
           if (
             record.target === layer ||
@@ -1849,10 +1896,33 @@ export const ANNOTATE_RUNTIME = String.raw`if (declared("annotate")) {
           ) {
             continue;
           }
-          scheduleAnchor(false);
-          return;
+          if (record.type === "attributes") {
+            attrChanged = true;
+          } else {
+            structural = true;
+            break;
+          }
         }
-      }).observe(document, { childList: true, subtree: true, characterData: true });
+        if (structural) {
+          if (marks.length > 0) {
+            scheduleAnchor(false);
+          } else {
+            redraw();
+          }
+        } else if (attrChanged) {
+          redraw();
+        }
+      }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+      const redrawIfShowing = () => {
+        if (marks.length > 0 || heldShown() || pickShown()) {
+          redraw();
+        }
+      };
+      document.addEventListener("transitionend", redrawIfShowing, true);
+      document.addEventListener("transitioncancel", redrawIfShowing, true);
+      document.addEventListener("animationend", redrawIfShowing, true);
+      document.addEventListener("change", redrawIfShowing, true);
+      window.addEventListener("hashchange", redrawIfShowing);
       const isRootScroll = (target) =>
         target === document ||
         target === window ||
