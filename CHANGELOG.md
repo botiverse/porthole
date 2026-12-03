@@ -4,6 +4,11 @@
 section); the reasons for every change are in [docs/DECISIONS.md](docs/DECISIONS.md), by the
 P-numbers below.
 
+## 0.24.1
+
+- **Reuse ticket `authorize` allow on bucketed sealed subresources and evict on denial** (#180). For bucketed (`>= 24 h`) sessions where `sealFiles` seals a bucket-aligned `sessionEnd` different from the ticket's `access.expiresAt`, `serveAccess` now shares the ticket open's fresh `{ allow: true }` `answers` cache entry (keeping its original `until`) under `sealed.sessionEnd` so immediate subresources avoid a redundant `authorize.check` round trip within `ttlSeconds`. New ticket opens still check live against `now + sessionMs`, and any live denial in `refusalOf` evicts cached `answers` entries for the same `(instanceKey, viewer, subject, embed)` so revoked frames stop serving subresources immediately.
+- **For a host:** drop-in patch upgrade over `0.24.0`; no host API, wire protocol, CSP, sandbox, or `SHELL_RUNTIME` hash change.
+
 ## 0.24.0
 
 - **Parallel external script preloading** (P161, #178). Before executing author `<script src>` tags sequentially in `runScripts`, the shell now injects `<link rel="preload" as="script">` (and `<link rel="modulepreload">` for `type="module"`) for all stripped external scripts so the browser fetches them concurrently while preserving exact DOM order and browser-parser trust boundaries (`DOMParser` + strip unchanged). Capturing `error` events from synthetic preload links are swallowed on a shell-private `WeakSet` so author `<script>` error reporting is unchanged.
