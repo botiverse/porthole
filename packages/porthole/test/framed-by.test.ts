@@ -631,7 +631,7 @@ const RUNTIME_V0_16_0 = {
   // 'sha256-kQ5exMLmmcQ0p1EgSV2+XqOQ1HLYneKjWcDURdnjpvo=': 0.23.0–0.23.1 (default non-selectable interactive controls, P160).
   // Since: external script preload/modulepreload ahead of runScripts's ordered execution loop (P161)
   // and no-churn same-bucket renewal in adopt/renew (P083 amendment).
-  shell: "'sha256-iks49FfqXE0fB2bzw5sS2UJOAOg1a4jkuwdvwLJAYcM='",
+  shell: "'sha256-iMchxtZ/4T/fXRURMLdCgGfp+hO+JY4oXvfF03qHMQQ='",
   // 0.15.0's was 'sha256-3PZMe4arifdWHJU1jS0laR49wiWc/uBWIFddGJPyf/w=': 0.15.2's marks ride the
   // document's scroll (P147). 0.16.0's was 'sha256-uQ77dZDXcY6pKRoTylHpGXY+ZhhCt4WZhB/qDTQJ6BE=':
   // 0.16.1's, where an element pick says where it was picked (P150), was

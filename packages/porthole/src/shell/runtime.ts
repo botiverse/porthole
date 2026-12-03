@@ -341,6 +341,22 @@ export const SHELL_RUNTIME = String.raw`(() => {
   const sameDocumentOf = getterOf(destinationProto, "sameDocument");
   const urlOf = getterOf(destinationProto, "url");
   const preventNavigation = Event.prototype.preventDefault;
+  const stopImmediate = Event.prototype.stopImmediatePropagation;
+  const preloadLinks = new WeakSet();
+  const preloadAdd = WeakSet.prototype.add;
+  const preloadHas = WeakSet.prototype.has;
+  // Synthetic script-preload link elements inserted by the shell are an internal fetch hint:
+  // swallow their resource-error events before any page or check listener runs so only the
+  // author's own script element reports a missing script (P081, P161).
+  window.addEventListener(
+    "error",
+    (event) => {
+      if (event.target && callOf(preloadHas, preloadLinks, [event.target])) {
+        callOf(stopImmediate, event, []);
+      }
+    },
+    true,
+  );
   const applyOf = Reflect.apply;
   // A page of a set that a navigation opened (not its ticket's answer) says so as it arrives
   // (P098), below, once the shell can speak: the notice its last page sent as it left can reach
@@ -1800,6 +1816,7 @@ export const SHELL_RUNTIME = String.raw`(() => {
       if (nonce !== "") {
         link.nonce = nonce;
       }
+      callOf(preloadAdd, preloadLinks, [link]);
       head.append(link);
       links.push(link);
     }

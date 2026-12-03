@@ -6979,7 +6979,7 @@ default before either is chosen. It is a later commit; nothing of the server or 
 it. *(Shipped 2026-12-03 in P161 for platforms setting `supportsHiddenSurface: true` — including
 `webPlatform`: the content frame mounts hidden and inert (`visibility: hidden`, `opacity: 0`,
 `pointer-events: none`, `inert`, `aria-hidden="true"`) in parallel with the door, queues every
-incoming content message and load event at a single surface chokepoint so nothing reaches the
+incoming content message (up to `HELD_MOST`, dropping any overflow rather than replaying it) and load event at a single surface chokepoint so nothing reaches the
 bridge, `consent`, `show`, `resize`, `page`, or any host event until the door answers `open`, and
 tears down unseen if the door answers `blocked`, `framing`, or `timeout`. Accepted residual: before
 the door answers `blocked`, the hidden content frame's scripts already ran, so actions that do not
@@ -10486,7 +10486,8 @@ measurements justify `parse5`):
    non-interactive (`visibility: hidden`, `opacity: 0`, `pointer-events: none`, `inert`,
    `aria-hidden="true"`, `tabindex="-1"`, retaining full layout dimensions so loading proceeds at
    full priority) in parallel with the door frame, and wraps the content surface in a single
-   chokepoint that queues every incoming message and load event until the door answers `open`.
+   chokepoint that queues every incoming message (up to `HELD_MOST`, dropping any overflow rather
+   than replaying it) and load event until the door answers `open`.
    Nothing reaches the bridge (`consent`, `confirm`, `show`, `handlers`, `resize`, `error`,
    `refused`, `muted`), `pagesOfSet`, `annotations`, `find`, `storage`, or host events while the
    door is pending; any content outcome (including failure/timeout) is preserved until the door
