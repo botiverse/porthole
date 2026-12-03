@@ -59,8 +59,13 @@ export type Grant = (
   /** How long the ticket is good for, seconds (default 60). */
   readonly ttlSeconds?: number;
   /**
-   * How long the cookie the ticket buys stays good, seconds (default 3600): what a reload, and a
-   * url-mode app's every request, rides on.
+   * How long the cookie / sealed files session the ticket buys stays good, seconds (default 3600).
+   * For served file sets (`P083`/`P161`), grants of `< 86400` keep a 1-hour standalone address
+   * renewed hourly. Grants of `>= 86400` (24 h+) are quantized onto 24-hour UTC buckets + 1-hour
+   * midnight grace so same-day re-opens share one deterministic SIV URL and reuse browser cache;
+   * a `86400` grant lasts 1–25 h depending on UTC time of day, so hosts that want at least 24 h
+   * across UTC midnight (e.g. 48 h = `172800`) should grant two or more days. Once a session ends,
+   * subresource requests return 401 and the host recovers by re-opening with a fresh ticket.
    */
   readonly sessionSeconds?: number;
   /**
@@ -88,6 +93,11 @@ export type Grant = (
    * bridge never runs), and `issue` mints no door.
    */
   readonly embed?: true;
+  /**
+   * Whether this access's sealed files address uses 24-hour UTC bucketing (`sessionSeconds >= 86400`,
+   * P083/P161). Absent for `< 24 h` sessions, which keep the 1-hour standalone lifetime + hourly renew.
+   */
+  readonly bucketed?: true;
 };
 
 export interface TicketRecord {
@@ -126,6 +136,11 @@ export interface TicketRecord {
   readonly door?: true;
   /** An embed grant's (P143): the session it buys is an embed session. */
   readonly embed?: true;
+  /**
+   * Whether this access's sealed files address uses 24-hour UTC bucketing (`sessionSeconds >= 86400`,
+   * P083/P161). Absent for `< 24 h` sessions, which keep the 1-hour standalone lifetime + hourly renew.
+   */
+  readonly bucketed?: true;
 }
 
 /** Where tickets live between `issue` and their one use. Default: in memory (one process). */
@@ -242,6 +257,11 @@ export interface Access {
    * documents name no host. Absent for every other session.
    */
   readonly embed?: true;
+  /**
+   * Whether this access's sealed files address uses 24-hour UTC bucketing (`sessionSeconds >= 86400`,
+   * P083/P161). Absent for `< 24 h` sessions, which keep the 1-hour standalone lifetime + hourly renew.
+   */
+  readonly bucketed?: true;
 }
 
 /**

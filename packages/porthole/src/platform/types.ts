@@ -24,6 +24,11 @@ export interface SurfaceSpec {
   readonly fill?: boolean;
   /** The height to start at (a remembered height, so a frame mounting again doesn't jump). */
   readonly initialHeightPx: number;
+  /**
+   * Mount hidden and non-interactive until `Surface.setVisible(true)` is called (P125 parallel-mount):
+   * keeps full layout dimensions so loading proceeds at full priority while painting nothing to the user.
+   */
+  readonly hidden?: boolean;
 }
 
 /** One isolated frame. */
@@ -33,6 +38,11 @@ export interface Surface {
   readonly element: unknown;
   setHeight(px: number): void;
   setColorScheme(scheme: ColorScheme): void;
+  /**
+   * Reveals or hides a surface mounted with `SurfaceSpec.hidden` (P125 parallel-mount).
+   * Platforms implementing `setVisible` set `PlatformHost.supportsHiddenSurface = true`.
+   */
+  setVisible?(visible: boolean): void;
   /**
    * Whether the embedding page has transient user activation now (a gesture in the frame
    * activates its ancestors), or undefined where the platform can't tell. The gesture gate reads
@@ -82,6 +92,12 @@ export interface DoorSurface {
 
 export interface PlatformHost<Container = HTMLElement> {
   readonly name: string;
+  /**
+   * Whether `createSurface` honors `SurfaceSpec.hidden` and returns `Surface.setVisible` (P125
+   * parallel-mount). When true, `createHost` mounts the content frame hidden in parallel with its
+   * door and reveals it only once the door answers `open`; otherwise it waits for the door first.
+   */
+  readonly supportsHiddenSurface?: boolean;
   /** Creates an isolated frame in `container`, its policy set before its document loads. */
   createSurface(container: Container, spec: SurfaceSpec): Surface;
   /**

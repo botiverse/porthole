@@ -1611,53 +1611,133 @@ describe("after the security review of 0.6.0's first cut", () => {
     expect(oversize.map((each) => each.rule)).toEqual(["size"]);
   }, 60_000);
 
-  it("a sealed address opens on its own for an hour; then only the running page's own loads, while its session lasts; its shell renews it", async () => {
+  it("a sealed address is deterministic per 24h UTC bucket (SIV), keeps viewer/subject isolated, does not churn on same-day renew, and rolls over past the bucket + 1h grace (P083)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
+    const day0 = Date.UTC(2026, 11, 3, 10, 0, 0);
+    vi.setSystemTime(day0);
     const app = frames();
-    const location = await app.server.issue(site("1"), {
-      viewer: "ada",
-      subject: "share-1",
-      sessionSeconds: 4 * 3_600,
-    });
-    const answer = await app.server.handle(req(location.url, navigate));
-    const html = (await answer?.text()) ?? "";
-    const base = /"address":"([^"]+)"/u.exec(html)?.[1] ?? "";
-    const expires = Number(/"expires":(\d+)/u.exec(html)?.[1]);
-    expect(expires - Date.now()).toBeGreaterThan(3_590_000);
-    expect(expires - Date.now()).toBeLessThanOrEqual(3_600_000);
+    const openFor = async (viewer: string, subject: string, sessionSeconds = 3 * 86_400) => {
+      const loc = await app.server.issue(site("1"), { viewer, subject, sessionSeconds });
+      const answer = await app.server.handle(req(loc.url, navigate));
+      const html = (await answer?.text()) ?? "";
+      return {
+        origin: loc.origin,
+        base: /"address":"([^"]+)"/u.exec(html)?.[1] ?? "",
+        expires: Number(/"expires":(\d+)/u.exec(html)?.[1]),
+      };
+    };
+
+    const first = await openFor("ada", "share-1");
+    // Bucket end (Day 1 00:00 UTC) + 1h grace = Day 1 01:00 UTC.
+    const expectedBucketEnd = Date.UTC(2026, 11, 4, 1, 0, 0);
+    expect(first.expires).toBe(expectedBucketEnd);
+
+    // Re-opening hours later in the same UTC day produces the exact same URL (browser cache hit).
+    vi.setSystemTime(Date.UTC(2026, 11, 3, 22, 30, 0));
+    const sameDay = await openFor("ada", "share-1");
+    expect(sameDay.base).toBe(first.base);
+    expect(sameDay.expires).toBe(first.expires);
+
+    // Different viewer or different subject always gets a distinct sealed URL.
+    const otherViewer = await openFor("bob", "share-1");
+    const otherSubject = await openFor("ada", "share-2");
+    expect(otherViewer.base).not.toBe(first.base);
+    expect(otherSubject.base).not.toBe(first.base);
+    expect(otherViewer.base).not.toBe(otherSubject.base);
+
     const own = {
       "sec-fetch-site": "same-origin",
       "sec-fetch-mode": "cors",
       "sec-fetch-dest": "empty",
     };
     // Only the page itself renews its address: never a navigation, never another site.
-    expect((await fetchAt(app, `${base}__porthole/renew`, navigate)).status).toBe(403);
+    expect((await fetchAt(app, `${first.base}__porthole/renew`, navigate)).status).toBe(403);
     expect(
-      (await fetchAt(app, `${base}__porthole/renew`, { ...own, "sec-fetch-site": "cross-site" }))
-        .status,
+      (
+        await fetchAt(app, `${first.base}__porthole/renew`, {
+          ...own,
+          "sec-fetch-site": "cross-site",
+        })
+      ).status,
     ).toBe(403);
-    vi.setSystemTime(Date.now() + 3_700_000);
-    // Opened on its own (a tab, a history entry): ended.
-    expect((await fetchAt(app, base, navigate)).status).toBe(401);
-    expect((await fetchAt(app, `${base}data.json`, { "sec-fetch-site": "none" })).status).toBe(401);
-    // The running page's own loads, from the address it holds: until the session ends.
-    expect((await fetchAt(app, `${base}data.json`, own)).status).toBe(200);
-    // Its shell renews the address, from the address it holds; opened on its own, it has ended.
-    expect((await fetchAt(app, `${base}__porthole/renew`, navigate)).status).toBe(401);
-    const renewed = (await (await fetchAt(app, `${base}__porthole/renew`, own)).json()) as {
+
+    // Renewing inside the same UTC bucket keeps the exact same URL (no cache churn).
+    const sameDayRenew = (await (
+      await fetchAt(app, `${first.base}__porthole/renew`, own)
+    ).json()) as {
       base: string;
       expires: number;
     };
-    expect(renewed.base).not.toBe(base);
-    expect(renewed.base.startsWith(`${location.origin}/__porthole/f/`)).toBe(true);
+    expect(sameDayRenew.base).toBe(first.base);
+    expect(sameDayRenew.expires).toBe(first.expires);
+
+    // Past bucket end + 1h grace (Day 1 01:05 UTC): standalone open ends, ownLoad stays valid until session end.
+    vi.setSystemTime(Date.UTC(2026, 11, 4, 1, 5, 0));
+    expect((await fetchAt(app, first.base, navigate)).status).toBe(401);
+    expect(
+      (await fetchAt(app, `${first.base}data.json`, { "sec-fetch-site": "none" })).status,
+    ).toBe(401);
+    expect((await fetchAt(app, `${first.base}data.json`, own)).status).toBe(200);
+    expect((await fetchAt(app, `${first.base}__porthole/renew`, navigate)).status).toBe(401);
+
+    // Renewing in the next UTC bucket moves to Day 1's deterministic bucket.
+    const renewed = (await (await fetchAt(app, `${first.base}__porthole/renew`, own)).json()) as {
+      base: string;
+      expires: number;
+    };
+    expect(renewed.base).not.toBe(first.base);
+    expect(renewed.base.startsWith(`${first.origin}/__porthole/f/`)).toBe(true);
+    expect(renewed.expires).toBe(Date.UTC(2026, 11, 5, 1, 0, 0));
     expect((await fetchAt(app, renewed.base, navigate)).status).toBe(200);
-    // The host's check still decides, and the session's end is the end.
+
+    // The host's authorize check still refuses immediately on revocation (P050).
     app.revoked.add("share-1");
-    expect((await fetchAt(app, `${base}data.json`, own)).status).toBe(403);
+    expect((await fetchAt(app, `${first.base}data.json`, own)).status).toBe(403);
+    expect((await fetchAt(app, `${renewed.base}data.json`, own)).status).toBe(403);
     app.revoked.delete("share-1");
-    vi.setSystemTime(Date.now() + 4 * 3_600_000);
-    expect((await fetchAt(app, `${base}data.json`, own)).status).toBe(401);
+
+    // Past the 3-day session end (Day 3 01:05 UTC): both addresses end.
+    vi.setSystemTime(Date.UTC(2026, 11, 6, 1, 5, 0));
+    expect((await fetchAt(app, `${first.base}data.json`, own)).status).toBe(401);
     expect((await fetchAt(app, `${renewed.base}data.json`, own)).status).toBe(401);
+
+    // Short sessions (< 24h, e.g. 600s untracked login or 23h session) keep exact original P083
+    // behavior: standalone lifetime capped at 1h (min(expiresAt, now + 1h)), renewed hourly.
+    const short = await openFor("ada", "short-1", 600);
+    expect(short.expires - Date.now()).toBeLessThanOrEqual(600_000);
+    vi.setSystemTime(Date.now() + 601_000);
+    expect((await fetchAt(app, `${short.base}data.json`, own)).status).toBe(401);
+
+    const subDay = await openFor("ada", "subday-23h", 23 * 3_600);
+    expect(subDay.expires - Date.now()).toBeGreaterThan(3_590_000);
+    expect(subDay.expires - Date.now()).toBeLessThanOrEqual(3_600_000);
+    vi.setSystemTime(Date.now() + 3_700_000);
+    expect((await fetchAt(app, subDay.base, navigate)).status).toBe(401);
+    expect((await fetchAt(app, `${subDay.base}data.json`, own)).status).toBe(200);
+    const subDayRenewed = (await (
+      await fetchAt(app, `${subDay.base}__porthole/renew`, own)
+    ).json()) as { base: string; expires: number };
+    expect(subDayRenewed.base).not.toBe(subDay.base);
+    expect(subDayRenewed.expires - Date.now()).toBeLessThanOrEqual(3_600_000);
+    expect((await fetchAt(app, subDayRenewed.base, navigate)).status).toBe(200);
+
+    // 23:30 UTC open: a 24h grant (86400s) yields 1.5h until Day+1 01:00 UTC (at 01:05 ownLoad is 401);
+    // a 48h grant (2 * 86400s) guarantees >= 25h across UTC midnight and renews cleanly at 00:55 UTC.
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 23, 30, 0));
+    const oneDayLate = await openFor("ada", "late-24h", 86_400);
+    const twoDayLate = await openFor("ada", "late-48h", 2 * 86_400);
+    expect(oneDayLate.expires).toBe(Date.UTC(2026, 11, 11, 1, 0, 0));
+    expect(twoDayLate.expires).toBe(Date.UTC(2026, 11, 11, 1, 0, 0));
+    vi.setSystemTime(Date.UTC(2026, 11, 11, 0, 55, 0));
+    const twoDayRenewed = (await (
+      await fetchAt(app, `${twoDayLate.base}__porthole/renew`, own)
+    ).json()) as { base: string; expires: number };
+    expect(twoDayRenewed.base).not.toBe(twoDayLate.base);
+    expect(twoDayRenewed.expires).toBe(Date.UTC(2026, 11, 12, 1, 0, 0));
+    vi.setSystemTime(Date.UTC(2026, 11, 11, 1, 5, 0));
+    expect((await fetchAt(app, `${oneDayLate.base}data.json`, own)).status).toBe(401);
+    expect((await fetchAt(app, `${twoDayLate.base}data.json`, own)).status).toBe(200);
+    expect((await fetchAt(app, twoDayRenewed.base, navigate)).status).toBe(200);
   });
 
   it("a tab: a subresource without a session is refused with no state; only a page opening begins an entry", async () => {

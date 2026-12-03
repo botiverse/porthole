@@ -71,6 +71,8 @@ export interface Keys {
 
 /** What a sealed value is bound to, so it can never be taken for anything else sealed. */
 const SEAL_CONTEXT = utf8("porthole/files");
+/** Purpose label hashed ahead of the canonical plaintext to derive a deterministic SIV (P083). */
+const SEAL_IV_CONTEXT = "porthole/files-siv\0";
 
 export function createKeys(secret: Uint8Array): Keys {
   if (secret.byteLength < 32) {
@@ -81,6 +83,7 @@ export function createKeys(secret: Uint8Array): Keys {
   const instanceKey = derive("instance");
   const signKey = derive("session");
   const sealKey = derive("files");
+  const sealIvKey = derive("files-iv");
   let sealing: Promise<CryptoKey> | null = null;
   const sealingKey = (): Promise<CryptoKey> =>
     (sealing ??= crypto.subtle.importKey("raw", new Uint8Array(sealKey), "AES-GCM", false, [
@@ -117,12 +120,13 @@ export function createKeys(secret: Uint8Array): Keys {
       }
     },
     seal: async (value) => {
-      const iv = randomBytes(12);
+      const canonical = canonicalJson(value);
+      const iv = mac(sealIvKey, `${SEAL_IV_CONTEXT}${canonical}`).subarray(0, 12);
       const sealed = new Uint8Array(
         await crypto.subtle.encrypt(
           { name: "AES-GCM", iv: new Uint8Array(iv), additionalData: new Uint8Array(SEAL_CONTEXT) },
           await sealingKey(),
-          new Uint8Array(utf8(JSON.stringify(value))),
+          new Uint8Array(utf8(canonical)),
         ),
       );
       const token = new Uint8Array(iv.length + sealed.length);

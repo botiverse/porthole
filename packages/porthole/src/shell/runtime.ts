@@ -341,6 +341,22 @@ export const SHELL_RUNTIME = String.raw`(() => {
   const sameDocumentOf = getterOf(destinationProto, "sameDocument");
   const urlOf = getterOf(destinationProto, "url");
   const preventNavigation = Event.prototype.preventDefault;
+  const stopImmediate = Event.prototype.stopImmediatePropagation;
+  const preloadLinks = new WeakSet();
+  const preloadAdd = WeakSet.prototype.add;
+  const preloadHas = WeakSet.prototype.has;
+  // Synthetic script-preload link elements inserted by the shell are an internal fetch hint:
+  // swallow their resource-error events before any page or check listener runs so only the
+  // author's own script element reports a missing script (P081, P161).
+  window.addEventListener(
+    "error",
+    (event) => {
+      if (event.target && callOf(preloadHas, preloadLinks, [event.target])) {
+        callOf(stopImmediate, event, []);
+      }
+    },
+    true,
+  );
   const applyOf = Reflect.apply;
   // A page of a set that a navigation opened (not its ticket's answer) says so as it arrives
   // (P098), below, once the shell can speak: the notice its last page sent as it left can reach
@@ -1684,6 +1700,9 @@ export const SHELL_RUNTIME = String.raw`(() => {
     if (filesBase === null || typeof base !== "string" || callOf(indexIn, base, [prefix]) !== 0 || callOf(indexIn, callOf(sliceOf, base, [prefix.length, -1]), ["/"]) !== -1 || callOf(sliceOf, base, [-1]) !== "/") {
       return false;
     }
+    if (base === filesBase) {
+      return true;
+    }
     const here = location.href;
     if (here.indexOf(filesBase) === 0) {
       try {
@@ -1697,6 +1716,7 @@ export const SHELL_RUNTIME = String.raw`(() => {
   if (filesBase !== null && typeof plan.files.expires === "number") {
     const nativeFetch = window.fetch.bind(window);
     const renewIn = (expires) => Math.max(30000, expires - Date.now() - 300000);
+    let lastExpires = plan.files.expires;
     const renew = () => {
       nativeFetch(filesBase + "__porthole/renew", { credentials: "omit", cache: "no-store" })
         .then((answer) => (answer.ok ? answer.json() : null))
@@ -1704,6 +1724,10 @@ export const SHELL_RUNTIME = String.raw`(() => {
           if (!renewed || typeof renewed.expires !== "number" || !adopt(renewed.base)) {
             return;
           }
+          if (renewed.expires <= lastExpires) {
+            return;
+          }
+          lastExpires = renewed.expires;
           setTimeout(renew, renewIn(renewed.expires));
         })
         .catch(() => setTimeout(renew, 60000));
@@ -1740,36 +1764,101 @@ export const SHELL_RUNTIME = String.raw`(() => {
     }
     return found;
   };
-  const runScripts = async (scripts) => {
-    const placed = markers();
-    for (const { script, id } of scripts) {
-      const marker = placed.get(id);
-      if (marker === undefined) {
+  const JS_SCRIPT_TYPES = new Set([
+    "",
+    "text/javascript",
+    "application/javascript",
+    "application/ecmascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+  ]);
+  // Preload every external script of the stripped document in parallel before the sequential
+  // execution loop below runs them in document order. CSP script-src governs preload/modulepreload.
+  const preloadScripts = (scripts) => {
+    const head = document.head;
+    if (head === null) {
+      return [];
+    }
+    const links = [];
+    for (const { script } of scripts) {
+      const src = script.getAttribute("src");
+      if (src === null || src === "" || script.hasAttribute("nomodule")) {
         continue;
       }
-      const live = document.createElement("script");
-      for (const attribute of Array.from(script.attributes)) {
-        live.setAttribute(attribute.name, attribute.value);
+      const rawType = (script.getAttribute("type") || "").split(";")[0].trim().toLowerCase();
+      const isModule = rawType === "module";
+      if (!isModule && !JS_SCRIPT_TYPES.has(rawType)) {
+        continue;
       }
-      // A script made by a script is async unless told otherwise: keep the page's order.
-      live.async = script.hasAttribute("async");
+      const link = document.createElement("link");
+      link.rel = isModule ? "modulepreload" : "preload";
+      if (!isModule) {
+        link.as = "script";
+      }
+      link.href = src;
+      for (const attr of ["crossorigin", "referrerpolicy", "integrity", "fetchpriority"]) {
+        const value = script.getAttribute(attr);
+        if (value !== null) {
+          link.setAttribute(attr, value);
+        }
+      }
       if (nonce !== "") {
-        live.nonce = nonce;
+        link.nonce = nonce;
       }
-      live.textContent = script.textContent;
-      const external = live.hasAttribute("src") && !live.async && live.type !== "module";
-      const loaded = external
-        ? new Promise((resolve) => {
-            live.addEventListener("load", resolve);
-            live.addEventListener("error", () => {
-              report("Couldn't load " + live.src);
-              resolve();
-            });
-          })
-        : null;
-      marker.replaceWith(live);
-      if (loaded !== null) {
-        await loaded;
+      callOf(preloadAdd, preloadLinks, [link]);
+      head.append(link);
+      links.push(link);
+    }
+    return links;
+  };
+  const runScripts = async (scripts) => {
+    const placed = markers();
+    const preloads = preloadScripts(scripts);
+    try {
+      for (const { script, id } of scripts) {
+        const marker = placed.get(id);
+        if (marker === undefined) {
+          continue;
+        }
+        const live = document.createElement("script");
+        for (const attribute of Array.from(script.attributes)) {
+          live.setAttribute(attribute.name, attribute.value);
+        }
+        // A script made by a script is async unless told otherwise: keep the page's order.
+        live.async = script.hasAttribute("async");
+        if (nonce !== "") {
+          live.nonce = nonce;
+        }
+        live.textContent = script.textContent;
+        const external = live.hasAttribute("src") && !live.async && live.type !== "module";
+        const loaded = external
+          ? new Promise((resolve) => {
+              live.addEventListener("load", resolve);
+              live.addEventListener("error", () => {
+                report("Couldn't load " + live.src);
+                resolve();
+              });
+            })
+          : null;
+        marker.replaceWith(live);
+        if (loaded !== null) {
+          await loaded;
+        }
+      }
+    } finally {
+      for (const link of preloads) {
+        link.remove();
       }
     }
   };

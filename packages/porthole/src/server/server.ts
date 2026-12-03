@@ -75,8 +75,16 @@ const FILES_PREFIX = "/__porthole/f/";
 const ASSET_ROUTE = /^\/_blob\/([0-9a-f]{32})$/u;
 /** The same, under a frame's sealed files' address (P091): `<base>__porthole/blob/<id>`. */
 const SEALED_ASSET = /^\/__porthole\/blob\/([0-9a-f]{32})$/u;
-/** How long a sealed files' address opens a page's files on its own (P083); the shell renews it. */
+/** Standalone lifetime for `< 24 h` sessions (original P083): 1 hour, renewed hourly. */
 const FILES_ADDRESS_MS = 3_600_000;
+/**
+ * Daily UTC cache bucket for `>= 24 h` sessions (P083/P161): opens of the same
+ * `(instance, viewer, subject)` within one 24-hour bucket share one deterministic SIV address so
+ * immutable subresources hit the browser's private HTTP cache across re-opens.
+ */
+const FILES_BUCKET_MS = 24 * 60 * 60 * 1_000;
+/** Minimum standalone lifetime across a UTC day boundary (grace added past bucket end). */
+const FILES_GRACE_MS = 3_600_000;
 /** Below a sealed address: where the page's shell renews it (no file has a `__porthole/` path). */
 const RENEW_PATH = "/__porthole/renew";
 /**
@@ -1030,6 +1038,7 @@ export function createServer(options: ServerOptions): PortholeServer {
       ...(session.a === 1 ? { anonymous: true } : {}),
       ...(typeof session.s === "string" ? { subject: session.s } : {}),
       ...(embed ? { embed: true as const } : {}),
+      ...(session.b === 1 ? { bucketed: true as const } : {}),
     };
   }
 
@@ -1057,19 +1066,50 @@ export function createServer(options: ServerOptions): PortholeServer {
    * A file set's file in a frame (P083): the sealed access in its path opens it, once it holds
    * for this origin and the host's check lets it in; every path under it is the same version's.
    */
-  /** A files' address for an access (P083): sealed, its own end within the session's. */
+  /**
+   * A files' address for an access (P083, amended by P161):
+   * - For `>= 24 h` sessions (ticket with `sessionMs >= FILES_BUCKET_MS`, or renewal of a `bucketed`
+   *   access): sealed deterministically (SIV) on a 24-hour UTC bucket + 1-hour midnight grace so
+   *   same-day re-opens share one URL and hit browser cache; same-bucket renewals return the same URL.
+   * - For `< 24 h` sessions: exact original P083 semantics — standalone lifetime capped at
+   *   `min(access.expiresAt, now + 1h)`, renewed hourly, never extended.
+   */
   async function sealFiles(
     access: Access,
+    sessionMs?: number,
   ): Promise<{ readonly base: string; readonly expires: number }> {
-    const expires = Math.min(access.expiresAt, Date.now() + FILES_ADDRESS_MS);
+    const now = Date.now();
+    const bucketed =
+      sessionMs !== undefined ? sessionMs >= FILES_BUCKET_MS : access.bucketed === true;
+    let sessionEnd: number;
+    let expires: number;
+    if (bucketed) {
+      const bucketStart = Math.floor(now / FILES_BUCKET_MS) * FILES_BUCKET_MS;
+      const bucketEnd = bucketStart + FILES_BUCKET_MS;
+      sessionEnd =
+        sessionMs !== undefined
+          ? bucketStart +
+            Math.min(
+              Math.floor(sessionMs / FILES_BUCKET_MS),
+              Math.floor(MAX_SESSION_SECONDS / 86_400),
+            ) *
+              FILES_BUCKET_MS +
+            FILES_GRACE_MS
+          : access.expiresAt;
+      expires = Math.min(sessionEnd, bucketEnd + FILES_GRACE_MS);
+    } else {
+      sessionEnd = access.expiresAt;
+      expires = Math.min(access.expiresAt, now + FILES_ADDRESS_MS);
+    }
     const token = await keys.seal({
       i: access.instance,
       w: access.viewer,
       x: expires,
-      e: access.expiresAt,
+      e: sessionEnd,
       ...(access.anonymous === true ? { a: 1 } : {}),
       ...(access.subject === undefined ? {} : { s: access.subject }),
       ...(access.embed === true ? { m: 1 } : {}),
+      ...(bucketed ? { b: 1 } : {}),
     });
     return { base: `${FILES_PREFIX}${token}/`, expires };
   }
@@ -1232,7 +1272,9 @@ export function createServer(options: ServerOptions): PortholeServer {
     // The page below its base the ticket was issued for (a page of a set, P125).
     const asked = cookie === null ? undefined : record?.page;
     const rest = isPageRest(asked) ? asked : undefined;
-    return serveAccess(request, access, cookie, undefined, rest);
+    const sessionMs =
+      cookie === null ? undefined : (record?.sessionSeconds ?? DEFAULT_SESSION_SECONDS) * 1_000;
+    return serveAccess(request, access, cookie, undefined, rest, sessionMs);
   }
 
   /** A door that doesn't open (P125): its status, reason and the host's code, if any. */
@@ -1341,6 +1383,8 @@ export function createServer(options: ServerOptions): PortholeServer {
     at?: FilesAt,
     /** The page below its files' base its ticket was issued for (a page of a set, P125). */
     pageAt?: string,
+    /** The ticket grant's session length in ms (used to bucket `e` deterministically, P083). */
+    sessionMs?: number,
   ): Promise<Response> {
     const method = request.method.toUpperCase();
     const refusal = await denied(request, access);
@@ -1405,7 +1449,7 @@ export function createServer(options: ServerOptions): PortholeServer {
       // A frame's document (a ticket's): its files carry its access in their path (P083). The
       // entry comes in the ticket's own answer (P025), its shell moving the frame to its address
       // there before anything loads, and renewing it before it ends.
-      const sealed = await sealFiles(access);
+      const sealed = await sealFiles(access, sessionMs);
       return serveFile({
         request,
         set: served.files,

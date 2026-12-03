@@ -137,6 +137,7 @@ const reachedOwnCdns = (reached: readonly string[]) =>
   [...reached].sort((a, b) => a.localeCompare(b));
 
 test("the libraries' own CDNs serve scripts and nothing else: a stylesheet, an image and a fetch never reach them (P078)", async ({
+  browser,
   page,
   context,
 }) => {
@@ -158,28 +159,36 @@ test("the libraries' own CDNs serve scripts and nothing else: a stylesheet, an i
   expect(reachedOwnCdns(reached)).toEqual(scripts);
 
   // Served (domain mode), under the harness's config that opens LIBRARY_CDNS.
-  reached.length = 0;
-  const served = await harness();
-  served.pages.set("libraries@1", OWN_CDN_PAGE);
-  const instance: InstanceRef = {
-    scope: "own-cdns",
-    document: { kind: "artifact", id: "libraries", version: "1", preset: "artifactCdn" },
-  };
-  const display = await mount(
-    page,
-    served.hostOrigin,
-    served.configs.artifactCdn as PortholeConfig,
-    await served.porthole.issue(instance, { viewer: "probe" }),
-    instance,
-  );
-  expect(await outcomeOf(display.read)).toEqual({ state: "loaded" });
-  const shown = await display.frame();
-  await expect.poll(() => shown.evaluate(() => document.body.dataset.fetched ?? "")).toBe("0");
-  await expect
-    .poll(() => shown.evaluate(() => document.documentElement.dataset.libraries ?? "0"))
-    .toBe(String(OWN_CDNS.length));
-  await settle(shown);
-  expect(reachedOwnCdns(reached)).toEqual(scripts);
+  // Use a fresh context so WebKit's per-top-site MemoryCache from the opaque run above does not
+  // satisfy the same CDN script URLs without hitting the route.
+  const servedContext = await browser.newContext();
+  try {
+    const servedReached = await routeOwnCdns(servedContext);
+    const servedPage = await servedContext.newPage();
+    const served = await harness();
+    served.pages.set("libraries@1", OWN_CDN_PAGE);
+    const instance: InstanceRef = {
+      scope: "own-cdns",
+      document: { kind: "artifact", id: "libraries", version: "1", preset: "artifactCdn" },
+    };
+    const display = await mount(
+      servedPage,
+      served.hostOrigin,
+      served.configs.artifactCdn as PortholeConfig,
+      await served.porthole.issue(instance, { viewer: "probe" }),
+      instance,
+    );
+    expect(await outcomeOf(display.read)).toEqual({ state: "loaded" });
+    const shown = await display.frame();
+    await expect.poll(() => shown.evaluate(() => document.body.dataset.fetched ?? "")).toBe("0");
+    await expect
+      .poll(() => shown.evaluate(() => document.documentElement.dataset.libraries ?? "0"))
+      .toBe(String(OWN_CDNS.length));
+    await settle(shown);
+    expect(reachedOwnCdns(servedReached)).toEqual(scripts);
+  } finally {
+    await servedContext.close();
+  }
 });
 
 const ANY_SITE = "https://any-site.example";

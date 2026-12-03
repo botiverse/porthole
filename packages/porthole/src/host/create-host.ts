@@ -30,7 +30,7 @@ import {
 import type { HostFunctionBridge } from "../bridge/types.ts";
 import { compile } from "../compile/compile.ts";
 import { servesFiles } from "../files/paths.ts";
-import { pagesOfSet } from "./pages-of-set.ts";
+import { HELD_MOST, pagesOfSet } from "./pages-of-set.ts";
 import { declaredCapabilities, effectiveGates } from "../compile/policy.ts";
 import { isRefused } from "../bridge/refusal.ts";
 import { capabilitySpec } from "../config/capabilities.ts";
@@ -60,6 +60,7 @@ import { parseViewer } from "../runtime/levels.ts";
 import type {
   AnnotationControls,
   FindControls,
+  FrameOutcome,
   HostErrorKind,
   LinkLabelControls,
   DisplayEvents,
@@ -252,6 +253,15 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       let abort: AbortController | null = null;
       let outcomeWatch: OutcomeWatch | null = null;
       let door: { readonly frame: DoorSurface; readonly watch: DoorWatch } | null = null;
+      // Parallel-mount state (P125): while the door has not answered `open`, the content frame
+      // loads hidden and every message/load from it is queued at one chokepoint (nothing reaches
+      // the bridge, consent, show, resize, or any host event); opening flushes the queue in FIFO
+      // order, and a door block discards the queue and tears down both frames unseen.
+      let doorPending = false;
+      let flushDoorSurface: (() => void) | null = null;
+      let pendingOutcome: FrameOutcome | null = null;
+      let pendingInitialized = false;
+      let pendingNavigatedAway = false;
       // The addresses earlier runs were located at (P125): a ticket opens once, so a run given one
       // again is told to the host (its outcome is the server's word, unchanged).
       const locatedAt = new Set<string>();
@@ -1020,6 +1030,11 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       };
 
       const stop = () => {
+        doorPending = false;
+        flushDoorSurface = null;
+        pendingOutcome = null;
+        pendingInitialized = false;
+        pendingNavigatedAway = false;
         // A run that ran a page with storage of its own making and never heard it used: no (P111).
         if (bridge !== null && handshaken && !storageTold && compiled.shell?.storage === "memory") {
           emit("storage", { used: false });
@@ -1053,16 +1068,17 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       const timeoutMs = config.limits.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
 
       /**
-       * A served display with a door (P125): its door first, alone, in a frame of the host's own;
-       * its frame only once the door said `open`, within what is left of the run's time. A door
-       * that said `blocked` (or never ran, or never answered) is the run's outcome, and nothing of
-       * the content is framed. A location without a door (an older server, a locator that drops
-       * it, a clean address someone framed) is refused before any frame is made: `blocked:
-       * locate`, and the host hears why (`door`). Nothing infers a door's word from anything else.
+       * A served display with a door (P125): when the platform supports hidden surfaces
+       * (`supportsHiddenSurface`), the door and a hidden, non-interactive content frame mount in
+       * parallel so network loading overlaps; the content frame is revealed (and `initialized` /
+       * `loaded` / host handlers released) only once the door answers `open`. A door that answers
+       * `blocked` (or `framing` / `timeout`) tears down both frames immediately so the user never
+       * sees anything the content painted. Platforms without hidden-surface support fall back to
+       * sequential door-first mounting. A location without a door is refused before any frame.
        */
       const enter = (source: FrameSource, timeLeft = timeoutMs) => {
         if (!hasDoor || source.kind !== "url") {
-          start(source, timeLeft);
+          start(source, timeLeft, false);
           return;
         }
         if (source.door === undefined || platform.createDoor === undefined) {
@@ -1071,24 +1087,64 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           return;
         }
         const began = Date.now();
+        const parallel = platform.supportsHiddenSurface === true;
         const frame = platform.createDoor(container, { url: source.door });
+        if (parallel) {
+          doorPending = true;
+        }
+        let handleNavigatedAway: (() => void) | null = null;
         const watch = watchDoor({
           door: frame,
           timeoutMs: timeLeft,
           onOpen: () => {
             closeDoor();
-            start(source, Math.max(0, timeLeft - (Date.now() - began)));
+            if (!parallel) {
+              start(source, Math.max(0, timeLeft - (Date.now() - began)), false);
+              return;
+            }
+            doorPending = false;
+            surface?.setVisible?.(true);
+            const flush = flushDoorSurface;
+            flushDoorSurface = null;
+            flush?.();
+            if (pendingInitialized) {
+              pendingInitialized = false;
+              emit("initialized", undefined);
+              if (speaks) {
+                tellPage();
+              }
+            }
+            if (pendingOutcome !== null) {
+              const held = pendingOutcome;
+              pendingOutcome = null;
+              emit("outcome", held);
+            }
+            if (pendingNavigatedAway) {
+              pendingNavigatedAway = false;
+              handleNavigatedAway?.();
+            }
           },
           onOutcome: (outcome) => {
-            closeDoor();
+            if (parallel) {
+              stop();
+            } else {
+              closeDoor();
+            }
             emit("outcome", outcome);
           },
         });
         door = { frame, watch };
+        if (parallel) {
+          handleNavigatedAway = start(source, timeLeft, true);
+        }
       };
 
-      const start = (source: FrameSource, timeLeft: number) => {
+      const start = (source: FrameSource, timeLeft: number, hidden: boolean): (() => void) => {
         const navigatedAway = () => {
+          if (doorPending) {
+            pendingNavigatedAway = true;
+            return;
+          }
           emit("navigated", undefined);
           if (restarts < MAX_RESTARTS) {
             restarts += 1;
@@ -1108,6 +1164,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           allow: compiled.allow,
           referrerPolicy: compiled.referrerPolicy,
           colorScheme: scheme,
+          ...(hidden ? { hidden: true } : {}),
           // An app reports no size: its frame fills the host's container, at least the minimum;
           // so does any display the host mounts to fill, or whose layout fills (P065): its
           // content scrolls itself.
@@ -1124,9 +1181,112 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         // url-mode app's frame navigates as the app does (its entry page, then the app): never
         // started again.
         const mounted = mount.instance?.document;
+        // Single chokepoint while the door is pending (P125 parallel-mount): queue every incoming
+        // message and load event from the hidden content frame BEFORE pagesOfSet, watchOutcome, or
+        // the bridge see it, so nothing reaches consent, show, resize, page, annotations, or any
+        // host event until the door answers `open`.
+        const gated: Surface = hidden
+          ? (() => {
+              const heldMessages: unknown[] = [];
+              let heldLoads = 0;
+              const messageListeners = new Set<(message: unknown) => void>();
+              const loadListeners = new Set<() => void>();
+              let closed = false;
+              let released = false;
+              const deliverMessage = (message: unknown) => {
+                for (const listener of Array.from(messageListeners)) {
+                  if (closed) {
+                    return;
+                  }
+                  listener(message);
+                }
+              };
+              const deliverLoad = () => {
+                for (const listener of Array.from(loadListeners)) {
+                  if (closed) {
+                    return;
+                  }
+                  listener();
+                }
+              };
+              const unlisten = framed.transport.listen((message) => {
+                if (closed) {
+                  return;
+                }
+                if (!released) {
+                  if (heldMessages.length < HELD_MOST) {
+                    heldMessages.push(message);
+                  }
+                  return;
+                }
+                deliverMessage(message);
+              });
+              const unload = framed.onLoad(() => {
+                if (closed) {
+                  return;
+                }
+                if (!released) {
+                  heldLoads += 1;
+                  return;
+                }
+                deliverLoad();
+              });
+              flushDoorSurface = () => {
+                if (closed || released) {
+                  return;
+                }
+                released = true;
+                for (const message of heldMessages.splice(0)) {
+                  if (closed) {
+                    return;
+                  }
+                  deliverMessage(message);
+                }
+                const loadsToReplay = heldLoads;
+                heldLoads = 0;
+                for (let i = 0; i < loadsToReplay; i += 1) {
+                  if (closed) {
+                    return;
+                  }
+                  deliverLoad();
+                }
+              };
+              const teardown = () => {
+                closed = true;
+                heldMessages.length = 0;
+                heldLoads = 0;
+                messageListeners.clear();
+                loadListeners.clear();
+                unlisten();
+                unload();
+              };
+              return {
+                ...framed,
+                transport: {
+                  send: (message) => framed.transport.send(message),
+                  listen: (listener) => {
+                    messageListeners.add(listener);
+                    return () => messageListeners.delete(listener);
+                  },
+                  close: () => {
+                    teardown();
+                    framed.transport.close();
+                  },
+                },
+                onLoad: (listener) => {
+                  loadListeners.add(listener);
+                  return () => loadListeners.delete(listener);
+                },
+                destroy: () => {
+                  teardown();
+                  framed.destroy();
+                },
+              };
+            })()
+          : framed;
         const created = speaks
           ? pagesOfSet({
-              surface: framed,
+              surface: gated,
               set:
                 servesFiles(config) && mounted?.kind === "artifact"
                   ? { id: mounted.id, version: mounted.version }
@@ -1141,14 +1301,20 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
                 }
               },
             })
-          : framed;
+          : gated;
         surface = created;
         const watch = watchOutcome({
           surface: created,
           source,
           speaks,
           timeoutMs: timeLeft,
-          onOutcome: (outcome) => emit("outcome", outcome),
+          onOutcome: (outcome) => {
+            if (doorPending) {
+              pendingOutcome = outcome;
+              return;
+            }
+            emit("outcome", outcome);
+          },
           // A frame status from the content (P124): never shown, the host's to hear.
           refused: (message) => hostError(message, "frame-status"),
         });
@@ -1159,10 +1325,14 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           created.onLoad(() => {
             if (!ready) {
               ready = true;
-              emit("initialized", undefined);
+              if (doorPending) {
+                pendingInitialized = true;
+              } else {
+                emit("initialized", undefined);
+              }
             }
           });
-          return;
+          return navigatedAway;
         }
         // The host's access at issue says who is viewing (P087); else the mount's word.
         const viewer =
@@ -1259,8 +1429,12 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
                   connection?.hostContextChanged(hostContext());
                 }
               }
-              emit("initialized", undefined);
-              tellPage();
+              if (doorPending) {
+                pendingInitialized = true;
+              } else {
+                emit("initialized", undefined);
+                tellPage();
+              }
             }
           },
           ...(mount.document === undefined ? {} : { document: mount.document }),
@@ -1269,6 +1443,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         for (const [name, args] of replay) {
           (opened as unknown as Record<string, (...each: unknown[]) => unknown>)[name]?.(...args);
         }
+        return navigatedAway;
       };
 
       const run = () => {
