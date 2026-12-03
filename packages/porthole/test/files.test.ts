@@ -1740,6 +1740,65 @@ describe("after the security review of 0.6.0's first cut", () => {
     expect((await fetchAt(app, twoDayRenewed.base, navigate)).status).toBe(200);
   });
 
+  it("bucketed (>= 24h) sessions reuse the ticket's authorize allow on immediate subresources while revoking new frames and cached subresources at once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 10, 0, 0));
+    let allow = true;
+    let checks = 0;
+    const server = createServer({
+      content: { domain: DOMAIN, scheme: "https" },
+      secret,
+      hostOrigins: [HOST],
+      configs: {
+        artifact: presets.artifact({ isolation: "domain", contentOrigins: [CONTENT] }),
+      },
+      artifacts: fileStore({ "site@1": SET("1") }),
+      authorize: {
+        ttlSeconds: 30,
+        check: () => {
+          checks += 1;
+          return allow ? { allow: true } : { allow: false, code: "revoked" };
+        },
+      },
+    });
+
+    const firstLoc = await server.issue(site("1"), {
+      viewer: "ada",
+      subject: "s1",
+      sessionSeconds: 2 * 86_400,
+    });
+    const firstDoc = await server.handle(req(firstLoc.url, navigate));
+    expect(firstDoc?.status).toBe(200);
+    expect(checks).toBe(1);
+    const base = /"address":"([^"]+)"/u.exec((await firstDoc?.text()) ?? "")?.[1] ?? "";
+    expect(base).toContain("/__porthole/f/");
+
+    // Immediate subresource reuses the ticket's 30s authorize allow without a second check.
+    const asset = await server.handle(
+      req(`${base}data.json`, { ...subresource("empty"), referer: base }),
+    );
+    expect(asset?.status).toBe(200);
+    expect(checks).toBe(1);
+
+    // Revoking immediately denies a new ticket open AND evicts the bucketed subresource cache.
+    allow = false;
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 10, 0, 5));
+    const secondLoc = await server.issue(site("1"), {
+      viewer: "ada",
+      subject: "s1",
+      sessionSeconds: 2 * 86_400,
+    });
+    const secondDoc = await server.handle(req(secondLoc.url, navigate));
+    expect(secondDoc?.status).toBe(403);
+    expect(checks).toBe(2);
+
+    const revokedAsset = await server.handle(
+      req(`${base}data.json`, { ...subresource("empty"), referer: base }),
+    );
+    expect(revokedAsset?.status).toBe(403);
+    expect(checks).toBe(3);
+  });
+
   it("a tab: a subresource without a session is refused with no state; only a page opening begins an entry", async () => {
     const app = tabs();
     for (const mode of ["cors", "no-cors", "same-origin"]) {

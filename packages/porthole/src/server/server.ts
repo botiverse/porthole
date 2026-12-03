@@ -399,7 +399,10 @@ export function createServer(options: ServerOptions): PortholeServer {
       readonly answer: AuthorizeAnswer;
       readonly until: number;
       readonly scope: string;
+      readonly instanceKey: string;
+      readonly viewer: string;
       readonly subject: string | null;
+      readonly embed: boolean;
     }
   >();
 
@@ -530,6 +533,17 @@ export function createServer(options: ServerOptions): PortholeServer {
         );
   }
 
+  function answerKey(access: Access, expiresAt = access.expiresAt): string {
+    return JSON.stringify([
+      keys.instanceKey(access.instance),
+      access.viewer,
+      access.subject ?? null,
+      expiresAt,
+      // An embed session's answer is its own (P143): never reused for another session.
+      ...(access.embed === true ? ["embed"] : []),
+    ]);
+  }
+
   /** The host's check (P050): null to go on, or its refusal and the host's code, if a good one. */
   async function refusalOf(
     request: Request,
@@ -538,14 +552,10 @@ export function createServer(options: ServerOptions): PortholeServer {
     if (authorize === undefined) {
       return null;
     }
-    const key = JSON.stringify([
-      keys.instanceKey(access.instance),
-      access.viewer,
-      access.subject ?? null,
-      access.expiresAt,
-      // An embed session's answer is its own (P143): never reused for another session.
-      ...(access.embed === true ? ["embed"] : []),
-    ]);
+    const instanceKey = keys.instanceKey(access.instance);
+    const subject = access.subject ?? null;
+    const embed = access.embed === true;
+    const key = answerKey(access);
     const at = Date.now();
     let answer = authorizeTtl > 0 ? answers.get(key) : undefined;
     if (answer === undefined || answer.until <= at) {
@@ -557,7 +567,7 @@ export function createServer(options: ServerOptions): PortholeServer {
           viewer: access.viewer,
           anonymous: access.anonymous === true,
           ...(access.subject === undefined ? {} : { subject: access.subject }),
-          ...(access.embed === true ? { embed: true as const } : {}),
+          ...(embed ? { embed: true as const } : {}),
           request,
         });
       } catch {
@@ -567,7 +577,10 @@ export function createServer(options: ServerOptions): PortholeServer {
         answer: given,
         until: at + authorizeTtl * 1_000,
         scope: access.instance.scope,
-        subject: access.subject ?? null,
+        instanceKey,
+        viewer: access.viewer,
+        subject,
+        embed,
       };
       if (authorizeTtl > 0) {
         if (answers.size > 10_000) {
@@ -580,6 +593,21 @@ export function createServer(options: ServerOptions): PortholeServer {
     const given = answer.answer as Partial<{ allow: unknown; code: unknown }> | null | undefined;
     if (given?.allow === true) {
       return null;
+    }
+    // A live denial on this access also invalidates any bucketed sealed-path cache entry for the
+    // same reader and instance so revoked frames stop serving subresources immediately.
+    if (authorizeTtl > 0) {
+      for (const [cachedKey, entry] of answers) {
+        if (
+          cachedKey !== key &&
+          entry.instanceKey === instanceKey &&
+          entry.viewer === access.viewer &&
+          entry.subject === subject &&
+          entry.embed === embed
+        ) {
+          answers.delete(cachedKey);
+        }
+      }
     }
     const code = typeof given?.code === "string" && CODE.test(given.code) ? given.code : undefined;
     return code === undefined ? {} : { code };
@@ -1077,7 +1105,7 @@ export function createServer(options: ServerOptions): PortholeServer {
   async function sealFiles(
     access: Access,
     sessionMs?: number,
-  ): Promise<{ readonly base: string; readonly expires: number }> {
+  ): Promise<{ readonly base: string; readonly expires: number; readonly sessionEnd: number }> {
     const now = Date.now();
     const bucketed =
       sessionMs !== undefined ? sessionMs >= FILES_BUCKET_MS : access.bucketed === true;
@@ -1111,7 +1139,7 @@ export function createServer(options: ServerOptions): PortholeServer {
       ...(access.embed === true ? { m: 1 } : {}),
       ...(bucketed ? { b: 1 } : {}),
     });
-    return { base: `${FILES_PREFIX}${token}/`, expires };
+    return { base: `${FILES_PREFIX}${token}/`, expires, sessionEnd };
   }
 
   /**
@@ -1450,6 +1478,23 @@ export function createServer(options: ServerOptions): PortholeServer {
       // entry comes in the ticket's own answer (P025), its shell moving the frame to its address
       // there before anything loads, and renewing it before it ends.
       const sealed = await sealFiles(access, sessionMs);
+      // For bucketed (>= 24h) sessions, sealed subresources carry the bucket-aligned `sessionEnd`
+      // rather than the ticket's `access.expiresAt`. Share the ticket's fresh allow answer under
+      // `sealed.sessionEnd` so the frame's immediate subresources reuse it within `ttlSeconds`
+      // without triggering a redundant authorize round trip, while a new frame still checks live.
+      if (authorize !== undefined && authorizeTtl > 0 && sealed.sessionEnd !== access.expiresAt) {
+        const source = answers.get(answerKey(access));
+        if (
+          source !== undefined &&
+          source.until > Date.now() &&
+          (source.answer as Partial<{ allow: unknown }>).allow === true
+        ) {
+          if (answers.size > 10_000) {
+            answers.clear();
+          }
+          answers.set(answerKey(access, sealed.sessionEnd), source);
+        }
+      }
       return serveFile({
         request,
         set: served.files,
