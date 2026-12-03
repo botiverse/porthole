@@ -277,3 +277,171 @@ test("an opaque widget that says it is blocked is told nothing and shown nothing
   );
   untold(await forgedHeard(read));
 });
+
+test("parallel-mount keeps the content iframe hidden until the door opens, then reveals it (P125)", async ({
+  page,
+}) => {
+  const served = await harness();
+  const id = `parallel-door-${process.pid}`;
+  served.pages.set(
+    `${id}@1`,
+    "<!doctype html><html><head><title>Parallel</title></head><body><main>content</main></body></html>",
+  );
+  const instance: InstanceRef = {
+    scope: `scope-${id}`,
+    document: { kind: "artifact", id, version: "1" },
+  };
+  const location = await served.porthole.issue(instance, { viewer: "probe" });
+
+  // Hold the door response until we verify the content iframe mounted hidden in parallel.
+  let releaseDoor!: () => void;
+  const doorHeld = new Promise<void>((resolve) => {
+    releaseDoor = resolve;
+  });
+  let doorArrived!: () => void;
+  const sawDoor = new Promise<void>((resolve) => {
+    doorArrived = resolve;
+  });
+  await page.route(/\/__porthole\/door\//u, async (route) => {
+    doorArrived();
+    await doorHeld;
+    await route.continue();
+  });
+
+  // Mount in the background (door is held).
+  const mounting = mount(
+    page,
+    served.hostOrigin,
+    served.configs.artifact as PortholeConfig,
+    location,
+    instance,
+  );
+  await sawDoor;
+
+  // Content iframe is already in the DOM loading in parallel, strictly hidden & non-interactive.
+  const hiddenCheck = await page.waitForFunction(() => {
+    const el = document.querySelector("iframe[data-porthole-frame]") as HTMLIFrameElement | null;
+    if (!el) return null;
+    const style = getComputedStyle(el);
+    return {
+      visibility: style.visibility,
+      opacity: style.opacity,
+      pointerEvents: style.pointerEvents,
+      ariaHidden: el.getAttribute("aria-hidden"),
+      inert: el.hasAttribute("inert"),
+    };
+  });
+  expect(await hiddenCheck.jsonValue()).toEqual({
+    visibility: "hidden",
+    opacity: "0",
+    pointerEvents: "none",
+    ariaHidden: "true",
+    inert: true,
+  });
+
+  // Release the door: content reveals once door opens.
+  releaseDoor();
+  const mounted = await mounting;
+  expect(await outcomeOf(mounted.read)).toEqual({ state: "loaded" });
+  const visibleCheck = await page.evaluate(() => {
+    const el = document.querySelector("iframe[data-porthole-frame]") as HTMLIFrameElement | null;
+    if (!el) return null;
+    const style = getComputedStyle(el);
+    return {
+      visibility: style.visibility,
+      opacity: style.opacity,
+      inert: el.hasAttribute("inert"),
+    };
+  });
+  expect(visibleCheck).toEqual({ visibility: "visible", opacity: "1", inert: false });
+  await page.unroute(/\/__porthole\/door\//u);
+});
+
+test("parallel-mount tears down the hidden content iframe unseen if the door blocks (P125)", async ({
+  page,
+}) => {
+  const served = await harness();
+  const deniedId = `parallel-denied-${process.pid}`;
+  served.pages.set(
+    `${deniedId}@1`,
+    "<!doctype html><html><head><title>Denied</title></head><body><main>fake sign-in</main></body></html>",
+  );
+  const deniedInstance: InstanceRef = {
+    scope: `scope-${deniedId}`,
+    document: { kind: "artifact", id: deniedId, version: "1" },
+  };
+  const deniedLocation = await served.porthole.issue(deniedInstance, {
+    viewer: "probe",
+    subject: deniedId,
+  });
+  served.revoked.add(deniedId);
+  let releaseDeniedDoor!: () => void;
+  const deniedDoorHeld = new Promise<void>((resolve) => {
+    releaseDeniedDoor = resolve;
+  });
+  let deniedDoorArrived!: () => void;
+  const sawDeniedDoor = new Promise<void>((resolve) => {
+    deniedDoorArrived = resolve;
+  });
+  await page.route(/\/__porthole\/door\//u, async (route) => {
+    deniedDoorArrived();
+    await deniedDoorHeld;
+    await route.continue();
+  });
+
+  // Watch all mutations on the page before mount to prove the content iframe was NEVER visible.
+  await page.addInitScript(() => {
+    const win = window as unknown as { everVisible: boolean; visObs?: MutationObserver };
+    win.everVisible = false;
+    const startObs = () => {
+      const obs = new MutationObserver(() => {
+        const el = document.querySelector(
+          "iframe[data-porthole-frame]",
+        ) as HTMLIFrameElement | null;
+        if (el && getComputedStyle(el).visibility !== "hidden") {
+          win.everVisible = true;
+        }
+      });
+      obs.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["style", "inert", "aria-hidden"],
+      });
+      win.visObs = obs;
+    };
+    if (document.documentElement) {
+      startObs();
+    } else {
+      document.addEventListener("DOMContentLoaded", startObs, { once: true });
+    }
+  });
+
+  const mountingDenied = mount(
+    page,
+    served.hostOrigin,
+    served.configs.artifact as PortholeConfig,
+    deniedLocation,
+    deniedInstance,
+  );
+  await sawDeniedDoor;
+  releaseDeniedDoor();
+  const deniedMounted = await mountingDenied;
+  expect(await outcomeOf(deniedMounted.read)).toEqual({
+    state: "blocked",
+    reason: "denied",
+    status: 403,
+    code: "revoked",
+  });
+  const afterBlocked = await page.evaluate(() => {
+    const win = window as unknown as { everVisible: boolean; visObs?: MutationObserver };
+    win.visObs?.disconnect();
+    return {
+      framesLeft: document.querySelectorAll("iframe[data-porthole-frame]").length,
+      everVisible: win.everVisible,
+    };
+  });
+  expect(afterBlocked).toEqual({ framesLeft: 0, everVisible: false });
+  served.revoked.delete(deniedId);
+  await page.unroute(/\/__porthole\/door\//u);
+});

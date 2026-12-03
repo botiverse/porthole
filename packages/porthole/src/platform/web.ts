@@ -11,6 +11,7 @@ import type { DoorSurface, PlatformHost, Surface, SurfaceSpec } from "./types.ts
  */
 export const webPlatform: PlatformHost = {
   name: "web",
+  supportsHiddenSurface: true,
   createSurface(container: HTMLElement, spec: SurfaceSpec): Surface {
     // oxlint-disable-next-line react/iframe-missing-sandbox -- set from the compiled config, next
     const frame = container.ownerDocument.createElement("iframe");
@@ -31,6 +32,26 @@ export const webPlatform: PlatformHost = {
         ? { height: "100%", minHeight: `${Math.max(0, Math.round(spec.initialHeightPx))}px` }
         : { height: `${Math.max(0, Math.round(spec.initialHeightPx))}px` }),
     });
+    const applyVisibility = (visible: boolean) => {
+      if (visible) {
+        frame.removeAttribute("aria-hidden");
+        frame.removeAttribute("inert");
+        frame.removeAttribute("tabindex");
+        frame.style.visibility = "";
+        frame.style.opacity = "";
+        frame.style.pointerEvents = "";
+      } else {
+        frame.setAttribute("aria-hidden", "true");
+        frame.setAttribute("inert", "");
+        frame.setAttribute("tabindex", "-1");
+        frame.style.visibility = "hidden";
+        frame.style.opacity = "0";
+        frame.style.pointerEvents = "none";
+      }
+    };
+    if (spec.hidden === true) {
+      applyVisibility(false);
+    }
     const origin = spec.source.kind === "srcdoc" ? "null" : spec.source.origin;
     if (spec.source.kind === "srcdoc") {
       frame.srcdoc = spec.source.html;
@@ -69,6 +90,9 @@ export const webPlatform: PlatformHost = {
       },
       setColorScheme(scheme: ColorScheme) {
         frame.style.colorScheme = scheme;
+      },
+      setVisible(visible: boolean) {
+        applyVisibility(visible);
       },
       viewport() {
         const style = view.getComputedStyle(frame);

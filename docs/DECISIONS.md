@@ -2647,7 +2647,7 @@ windows and workers cross it).
 **Revisit when** content needs to load other versions' files (a diff view: through the host), or a
 browser keeps path matching across redirects.
 
-## P083 · 2026-10-18 · A page with files in a frame carries its access in its files' path, sealed · Accepted; amended by P091
+## P083 · 2026-10-18 · A page with files in a frame carries its access in its files' path, sealed · Accepted; amended by P091, P161
 
 **Decision.** Amends P025 for served pages with files. The ticket's answer is the version's entry
 page, in the shell, `no-store`, with no cookie; its plan carries the address of its files,
@@ -2704,7 +2704,12 @@ that throws from a module, fails to load a script, rejects with its own address 
 opening a file names `/__porthole/f/`: each says `./`; the shell renews its address under a clock
 moved 56 minutes on, and the page goes on loading its files), on Chromium, WebKit and Firefox.
 **Revisit when** WebKit keeps partitioned cookies in frames (then the cookie, stable addresses and
-the shared cache), or hosts need a version's files cached across sessions (a seal per day).
+the shared cache), or hosts need a version's files cached across sessions (a seal per day). *(Amended
+2026-12-03 by P161: `seal()` now derives a deterministic synthetic IV via an independent `files-iv`
+subkey over the canonical payload, and `sealFiles()` quantizes `>= 24 h` sessions onto a 24-hour UTC
+bucket + 1-hour grace so re-opens within the day share one address and hit the browser's private
+HTTP cache; short `< 24 h` sessions remain strictly capped at their grant length, same-bucket
+renewals do not rotate the address, and `authorize` + `no-store` HTML entries remain unchanged.)*
 
 ## P084 · 2026-10-18 · A served page with files opens its set's other pages in its frame · Accepted; amended by P098, P142
 
@@ -6971,7 +6976,11 @@ of sharing a scope, not a forged sign-in with a link out.
 frame opened together, the door's `blocked` winning even after `loaded`, door silence meaning
 `framing` only before a hello, content statuses still never taken), measured against the sequential
 default before either is chosen. It is a later commit; nothing of the server or the wire changes for
-it.
+it. *(Shipped 2026-12-03 in P161 for platforms setting `supportsHiddenSurface: true` — including
+`webPlatform`: the content frame mounts hidden and inert (`visibility: hidden`, `opacity: 0`,
+`pointer-events: none`, `inert`, `aria-hidden="true"`) in parallel with the door, holds
+`initialized`, `loaded`, and host capability handlers until the door answers `open`, and tears down
+unseen if the door answers `blocked`, `framing`, or `timeout`.)*
 
 **Revisit when** a host needs a later block told in a display with files (then: start it again on a
 dropped status, its next run's first door says it), url mode gets a shell of Porthole's on the app's
@@ -10426,3 +10435,61 @@ updated shell runtime.
 prototypes), `test/framed-by.test.ts` (updated shell runtime hash), and real-browser Playwright
 verification of computed `user-select` on controls, normal text, and author overrides. No negative
 control: interactive-control selection defaults are a UX policy, not an isolation wall.
+
+## P161 · 2026-12-03 · Served load performance: parallel script preload, daily SIV sealed paths (P083), and hidden parallel-mount (P125) · Accepted
+
+From Raft (`#proj-workspace:#494` / `#proj-workspace:#495`): slow-network profiling (150 ms RTT,
+10 Mbps) of a multi-file Artifact showed three Porthole-layer costs: (a) `runScripts` awaited each
+external `<script>` serially before inserting the next (~2.0 s vs ~0.4 s as a normal webpage),
+(b) random-IV sealed paths (`P083`) busted 100% of browser HTTP cache across re-opens (0/30 hits),
+and (c) sequential door-then-content mounting (`P125`) added a full serial RTT before the content
+document even started loading.
+
+**Decision.** Three targeted changes that preserve every isolation boundary (the browser's own
+parser remains the sole HTML trust boundary; server-side HTML rewriting is deferred until post-fix
+measurements justify `parse5`):
+
+1. **Parallel external script preloading (`src/shell/runtime.ts`).** Before `runScripts`'s sequential
+   insertion loop, emit `<link rel="preload" as="script">` (and `<link rel="modulepreload">` for
+   `type="module"`, skipping `nomodule` and non-JS data scripts, matching `crossorigin`,
+   `referrerpolicy`, `integrity`, `fetchpriority`, and `nonce`) for every external script in the
+   already-stripped `scripts` list, then remove those `<link>` nodes in `finally`. Execution order is
+   unchanged, CSP `script-src` continues to govern every preload, and browsers fetch all external
+   scripts concurrently.
+2. **Deterministic 24-hour SIV sealing (amends P083; `src/server/keys.ts`, `src/server/server.ts`,
+   `src/shell/runtime.ts`).** `createKeys.seal` derives an independent `files-iv` subkey via
+   `HMAC-SHA256(secret, "porthole/files-iv")` and computes a synthetic 96-bit IV as
+   `HMAC-SHA256(sealIvKey, "porthole/files-siv\0" + canonicalJson(value)).subarray(0, 12)` over the
+   canonical plaintext (keeping `viewer` and `subject` inside the plaintext so different viewers
+   never share an address). `sealFiles` quantizes grants with `sessionSeconds >= 86_400` onto a
+   24-hour UTC bucket + 1-hour midnight grace (standalone lifetime changes from 1 hour to up to
+   25 hours; grants shorter than 24 hours remain strictly capped at `access.expiresAt`). Same-bucket
+   calls to `__porthole/renew` return the identical address without rotating `history.replaceState`
+   or busting cache; once `renew` returns `expires <= lastExpires`, the shell stops polling. Entry
+   HTML remains `no-store` / `private, no-cache`, and every file request still runs the host's live
+   `authorize` check (P050).
+3. **Hidden parallel-mount (amends P125; `src/platform/types.ts`, `src/platform/web.ts`,
+   `src/host/create-host.ts`).** Platforms that implement `SurfaceSpec.hidden` and
+   `Surface.setVisible` advertise `supportsHiddenSurface: true` (`webPlatform` sets it). On those
+   platforms, `createHost` mounts the content iframe hidden and non-interactive (`visibility: hidden`,
+   `opacity: 0`, `pointer-events: none`, `inert`, `aria-hidden="true"`, `tabindex="-1"`, retaining
+   full layout dimensions so loading proceeds at full priority) in parallel with the door frame.
+   `initialized`, `loaded`, `navigatedAway`, host capability handlers, and `confirm` prompts are held
+   until the door answers `open`, at which point the door is destroyed, the content frame is
+   revealed, and held events flush. If the door answers `blocked`, `framing`, or `timeout` — even
+   after content finished its handshake — both frames are torn down immediately so the user never
+   sees a painted pixel and no host handler or confirmation runs. Platforms without
+   `supportsHiddenSurface` keep the sequential door-first fallback.
+
+**Compatibility.** Backward-compatible with existing sealed tokens (`unseal` still reads the 12-byte
+IV prefix + AES-GCM ciphertext) and custom `PlatformHost` implementations. Updates `SHELL_RUNTIME`
+bytes (`test/framed-by.test.ts` hash updated).
+
+**Tested.** `test/files.test.ts` (24h deterministic SIV, viewer/subject isolation, same-day renew
+no-churn, post-bucket rollover, revocation, and `< 24 h` short-session cap), `test/outcome.test.ts`
+(parallel-mount hidden load, blocked-door teardown after handshake, handler/confirm gating, framing
+silence), `test/framed-by.test.ts` (pinned shell hash), `leak/served/files.spec.ts` (real-browser
+parallel script fetch verification + order preservation + same-day deterministic URL reuse), and
+`leak/served/outcome.spec.ts` (real-browser MutationObserver proof that a blocked parallel-mount
+content iframe is torn down without ever becoming visible). Full three-engine CI (`ci.yml`) and
+negative controls run on the branch before merge.

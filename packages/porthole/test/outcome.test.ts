@@ -5,6 +5,7 @@ import { createHost, presets, type PlatformHost, type PortholeConfig } from "../
 import { NO_DOOR, REUSED_LOCATION } from "../src/host/create-host.ts";
 import { LocateError } from "../src/host/locator.ts";
 import { FRAME_STATUS_METHOD, type FrameSource } from "../src/isolation/types.ts";
+import { MCP_APPS_METHODS } from "../src/protocol/mcp-apps.ts";
 import type { Surface } from "../src/platform/types.ts";
 
 /** A surface whose loads and messages the test makes happen. */
@@ -879,5 +880,236 @@ describe("createHost: every restart goes through a new door, with a new ticket (
     expect(outcomes).toEqual([{ state: "blocked", reason: "session", status: 401 }]);
     expect(contents, "no content frame after the restart's door blocked").toHaveLength(1);
     shown.destroy();
+  });
+});
+
+describe("createHost: parallel-mount when platform supports hidden surfaces (P125)", () => {
+  function parallelHarness(opts?: {
+    readonly onOpenLink?: (args: unknown) => boolean;
+    readonly confirm?: () => Promise<boolean>;
+  }) {
+    const ORIGIN = "https://a-x.example-usercontent.com";
+    let door: {
+      say(message: unknown): void;
+      load(): void;
+      destroyed: boolean;
+    } | null = null;
+    let content: {
+      say(message: unknown): void;
+      load(): void;
+      destroyed: boolean;
+      hiddenAtCreate: boolean;
+      visible: boolean;
+      everVisible: boolean;
+    } | null = null;
+    const makeChannel = () => {
+      const listeners = new Set<(message: unknown) => void>();
+      const loads = new Set<() => void>();
+      return {
+        transport: {
+          send: () => {},
+          listen: (listener: (message: unknown) => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          close: () => listeners.clear(),
+        },
+        onLoad: (listener: () => void) => {
+          loads.add(listener);
+          return () => loads.delete(listener);
+        },
+        say: (message: unknown) => {
+          for (const listener of Array.from(listeners)) {
+            listener(message);
+          }
+        },
+        load: () => {
+          for (const listener of Array.from(loads)) {
+            listener();
+          }
+        },
+      };
+    };
+    const platform: PlatformHost = {
+      name: "parallel-test",
+      supportsHiddenSurface: true,
+      createSurface: (_container, spec) => {
+        const ch = makeChannel();
+        const item = {
+          say: ch.say,
+          load: ch.load,
+          destroyed: false,
+          hiddenAtCreate: spec.hidden === true,
+          visible: spec.hidden !== true,
+          everVisible: spec.hidden !== true,
+        };
+        content = item;
+        return {
+          transport: ch.transport,
+          element: null,
+          setHeight: () => {},
+          setColorScheme: () => {},
+          setVisible: (visible: boolean) => {
+            item.visible = visible;
+            if (visible) {
+              item.everVisible = true;
+            }
+          },
+          userActivation: () => true,
+          onNavigated: () => () => {},
+          onLoad: ch.onLoad,
+          destroy: () => {
+            item.destroyed = true;
+          },
+        };
+      },
+      createDoor: () => {
+        const ch = makeChannel();
+        const item = { say: ch.say, load: ch.load, destroyed: false };
+        door = item;
+        return {
+          transport: ch.transport,
+          element: null,
+          onLoad: ch.onLoad,
+          destroy: () => {
+            item.destroyed = true;
+          },
+        };
+      },
+    };
+    const container = {
+      ownerDocument: {
+        defaultView: { location: { origin: "https://app.example" }, navigator: { language: "en" } },
+      },
+      getBoundingClientRect: () => ({ width: 600 }),
+    } as unknown as HTMLElement;
+    const config = presets.artifact({
+      isolation: "domain",
+      contentOrigins: ["https://*.example-usercontent.com"],
+      capabilities: { openLink: {} },
+    });
+    const outcomes: FrameOutcome[] = [];
+    let initializedCount = 0;
+    const shown = createHost(config, {
+      platform,
+      handlers: { openLink: opts?.onOpenLink ?? (() => true) },
+      ...(opts?.confirm ? { confirm: opts.confirm } : {}),
+      locator: {
+        locate: () =>
+          Promise.resolve({
+            url: `${ORIGIN}/__porthole/d/aaaaaaaaaaaaaaaa?ticket=t`,
+            origin: ORIGIN,
+            door: { url: `${ORIGIN}/__porthole/door/aaaaaaaaaaaaaaaa?ticket=d` },
+          }),
+      },
+    }).mount(container, {
+      displayId: "p1",
+      title: "Artifact",
+      scheme: "light",
+      instance: { scope: "s", document: { kind: "artifact", id: "p", version: "1" } },
+    });
+    shown.on("outcome", (each) => outcomes.push(each));
+    shown.on("initialized", () => {
+      initializedCount += 1;
+    });
+    return {
+      get door() {
+        return door;
+      },
+      get content() {
+        return content;
+      },
+      outcomes,
+      get initializedCount() {
+        return initializedCount;
+      },
+      shown,
+    };
+  }
+
+  test("content mounts hidden in parallel with door; holds initialized & loaded until door says open, then reveals", async () => {
+    const h = parallelHarness();
+    await vi.waitFor(() => expect(h.door).not.toBeNull());
+    expect(h.content, "content frame starts in parallel with the door").not.toBeNull();
+    expect(h.content!.hiddenAtCreate).toBe(true);
+    expect(h.content!.visible).toBe(false);
+    expect(h.content!.everVisible).toBe(false);
+
+    // Content finishes its handshake before the door answers.
+    h.content!.say({ jsonrpc: "2.0", id: 1, method: MCP_APPS_METHODS.initialize, params: {} });
+    h.content!.say({ jsonrpc: "2.0", method: MCP_APPS_METHODS.initialized, params: {} });
+    expect(h.content!.visible, "still hidden before door opens").toBe(false);
+    expect(h.initializedCount, "initialized held before door opens").toBe(0);
+    expect(h.outcomes, "loaded outcome held before door opens").toEqual([]);
+
+    // Door opens: door removed, content revealed, held initialized + loaded flushed.
+    h.door!.say(status({ state: "open" }));
+    expect(h.door!.destroyed).toBe(true);
+    expect(h.content!.visible).toBe(true);
+    expect(h.content!.everVisible).toBe(true);
+    expect(h.initializedCount).toBe(1);
+    expect(h.outcomes).toEqual([{ state: "loaded" }]);
+    h.shown.destroy();
+  });
+
+  test("door blocks even after content said hello: tears down hidden content without ever revealing or emitting loaded", async () => {
+    const openedLinks: unknown[] = [];
+    let confirmCalls = 0;
+    const h = parallelHarness({
+      onOpenLink: (args) => {
+        openedLinks.push(args);
+        return true;
+      },
+      confirm: async () => {
+        confirmCalls += 1;
+        return true;
+      },
+    });
+    await vi.waitFor(() => expect(h.door).not.toBeNull());
+    expect(h.content).not.toBeNull();
+
+    // Content completes handshake and tries to call openLink before door answers.
+    h.content!.say({ jsonrpc: "2.0", id: 1, method: MCP_APPS_METHODS.initialize, params: {} });
+    h.content!.say({ jsonrpc: "2.0", method: MCP_APPS_METHODS.initialized, params: {} });
+    h.content!.say({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "ui/open-link",
+      params: { url: "https://example.com" },
+    });
+    await Promise.resolve();
+    expect(openedLinks, "handler held while door is pending").toEqual([]);
+    expect(confirmCalls, "confirm UI held while door is pending").toBe(0);
+
+    // Door blocks: both frames torn down, content never revealed, no handler/confirm ran.
+    h.door!.say(status({ state: "blocked", reason: "denied", status: 403, code: "revoked" }));
+    await Promise.resolve();
+    expect(h.door!.destroyed).toBe(true);
+    expect(h.content!.destroyed).toBe(true);
+    expect(h.content!.everVisible, "user never saw a pixel of the blocked content frame").toBe(
+      false,
+    );
+    expect(h.initializedCount).toBe(0);
+    expect(openedLinks).toEqual([]);
+    expect(confirmCalls).toBe(0);
+    expect(h.outcomes).toEqual([
+      { state: "blocked", reason: "denied", status: 403, code: "revoked" },
+    ]);
+    h.shown.destroy();
+  });
+
+  test("door silence (framing) tears down hidden content even if content spoke first", async () => {
+    vi.useFakeTimers();
+    const h = parallelHarness();
+    await vi.waitFor(() => expect(h.door).not.toBeNull());
+    h.content!.say({ jsonrpc: "2.0", id: 1, method: MCP_APPS_METHODS.initialize, params: {} });
+    h.content!.say({ jsonrpc: "2.0", method: MCP_APPS_METHODS.initialized, params: {} });
+    h.door!.load();
+    vi.advanceTimersByTime(1_000);
+    expect(h.door!.destroyed).toBe(true);
+    expect(h.content!.destroyed).toBe(true);
+    expect(h.content!.everVisible).toBe(false);
+    expect(h.outcomes).toEqual([{ state: "blocked", reason: "framing" }]);
+    h.shown.destroy();
   });
 });

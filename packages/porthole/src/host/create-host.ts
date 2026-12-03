@@ -60,6 +60,7 @@ import { parseViewer } from "../runtime/levels.ts";
 import type {
   AnnotationControls,
   FindControls,
+  FrameOutcome,
   HostErrorKind,
   LinkLabelControls,
   DisplayEvents,
@@ -252,6 +253,15 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       let abort: AbortController | null = null;
       let outcomeWatch: OutcomeWatch | null = null;
       let door: { readonly frame: DoorSurface; readonly watch: DoorWatch } | null = null;
+      // Parallel-mount state (P125): while the door has not answered `open`, the content frame
+      // loads hidden; `initialized`, `loaded`, `navigatedAway`, and host handlers wait for `open`,
+      // and a door block tears everything down without ever revealing a pixel.
+      let doorPending = false;
+      let doorGate: Promise<boolean> | null = null;
+      let settleDoorGate: ((opened: boolean) => void) | null = null;
+      let pendingOutcome: FrameOutcome | null = null;
+      let pendingInitialized = false;
+      let pendingNavigatedAway = false;
       // The addresses earlier runs were located at (P125): a ticket opens once, so a run given one
       // again is told to the host (its outcome is the server's word, unchanged).
       const locatedAt = new Set<string>();
@@ -1019,7 +1029,19 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         door = null;
       };
 
+      const releaseDoorGate = (opened: boolean) => {
+        const settle = settleDoorGate;
+        settleDoorGate = null;
+        doorGate = null;
+        settle?.(opened);
+      };
+
       const stop = () => {
+        doorPending = false;
+        pendingOutcome = null;
+        pendingInitialized = false;
+        pendingNavigatedAway = false;
+        releaseDoorGate(false);
         // A run that ran a page with storage of its own making and never heard it used: no (P111).
         if (bridge !== null && handshaken && !storageTold && compiled.shell?.storage === "memory") {
           emit("storage", { used: false });
@@ -1053,16 +1075,17 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       const timeoutMs = config.limits.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
 
       /**
-       * A served display with a door (P125): its door first, alone, in a frame of the host's own;
-       * its frame only once the door said `open`, within what is left of the run's time. A door
-       * that said `blocked` (or never ran, or never answered) is the run's outcome, and nothing of
-       * the content is framed. A location without a door (an older server, a locator that drops
-       * it, a clean address someone framed) is refused before any frame is made: `blocked:
-       * locate`, and the host hears why (`door`). Nothing infers a door's word from anything else.
+       * A served display with a door (P125): when the platform supports hidden surfaces
+       * (`supportsHiddenSurface`), the door and a hidden, non-interactive content frame mount in
+       * parallel so network loading overlaps; the content frame is revealed (and `initialized` /
+       * `loaded` / host handlers released) only once the door answers `open`. A door that answers
+       * `blocked` (or `framing` / `timeout`) tears down both frames immediately so the user never
+       * sees anything the content painted. Platforms without hidden-surface support fall back to
+       * sequential door-first mounting. A location without a door is refused before any frame.
        */
       const enter = (source: FrameSource, timeLeft = timeoutMs) => {
         if (!hasDoor || source.kind !== "url") {
-          start(source, timeLeft);
+          start(source, timeLeft, false);
           return;
         }
         if (source.door === undefined || platform.createDoor === undefined) {
@@ -1071,24 +1094,65 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           return;
         }
         const began = Date.now();
+        const parallel = platform.supportsHiddenSurface === true;
         const frame = platform.createDoor(container, { url: source.door });
+        if (parallel) {
+          doorPending = true;
+          doorGate = new Promise<boolean>((resolve) => {
+            settleDoorGate = resolve;
+          });
+        }
+        let handleNavigatedAway: (() => void) | null = null;
         const watch = watchDoor({
           door: frame,
           timeoutMs: timeLeft,
           onOpen: () => {
             closeDoor();
-            start(source, Math.max(0, timeLeft - (Date.now() - began)));
+            if (!parallel) {
+              start(source, Math.max(0, timeLeft - (Date.now() - began)), false);
+              return;
+            }
+            doorPending = false;
+            surface?.setVisible?.(true);
+            releaseDoorGate(true);
+            if (pendingInitialized) {
+              pendingInitialized = false;
+              emit("initialized", undefined);
+              if (speaks) {
+                tellPage();
+              }
+            }
+            if (pendingOutcome !== null) {
+              const held = pendingOutcome;
+              pendingOutcome = null;
+              emit("outcome", held);
+            }
+            if (pendingNavigatedAway) {
+              pendingNavigatedAway = false;
+              handleNavigatedAway?.();
+            }
           },
           onOutcome: (outcome) => {
-            closeDoor();
+            if (parallel) {
+              stop();
+            } else {
+              closeDoor();
+            }
             emit("outcome", outcome);
           },
         });
         door = { frame, watch };
+        if (parallel) {
+          handleNavigatedAway = start(source, timeLeft, true);
+        }
       };
 
-      const start = (source: FrameSource, timeLeft: number) => {
+      const start = (source: FrameSource, timeLeft: number, hidden: boolean): (() => void) => {
         const navigatedAway = () => {
+          if (doorPending) {
+            pendingNavigatedAway = true;
+            return;
+          }
           emit("navigated", undefined);
           if (restarts < MAX_RESTARTS) {
             restarts += 1;
@@ -1108,6 +1172,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           allow: compiled.allow,
           referrerPolicy: compiled.referrerPolicy,
           colorScheme: scheme,
+          ...(hidden ? { hidden: true } : {}),
           // An app reports no size: its frame fills the host's container, at least the minimum;
           // so does any display the host mounts to fill, or whose layout fills (P065): its
           // content scrolls itself.
@@ -1148,7 +1213,15 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           source,
           speaks,
           timeoutMs: timeLeft,
-          onOutcome: (outcome) => emit("outcome", outcome),
+          onOutcome: (outcome) => {
+            if (doorPending) {
+              if (outcome.state === "loaded") {
+                pendingOutcome = outcome;
+              }
+              return;
+            }
+            emit("outcome", outcome);
+          },
           // A frame status from the content (P124): never shown, the host's to hear.
           refused: (message) => hostError(message, "frame-status"),
         });
@@ -1159,14 +1232,48 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           created.onLoad(() => {
             if (!ready) {
               ready = true;
-              emit("initialized", undefined);
+              if (doorPending) {
+                pendingInitialized = true;
+              } else {
+                emit("initialized", undefined);
+              }
             }
           });
-          return;
+          return navigatedAway;
         }
         // The host's access at issue says who is viewing (P087); else the mount's word.
         const viewer =
           (source.kind === "url" ? source.viewer : undefined) ?? mountViewer ?? undefined;
+        // While the door is pending in parallel-mount, hold host capability calls and confirm UI
+        // until the door opens; a blocked door cancels them before any handler runs.
+        const gatedHandlers = hidden
+          ? (Object.fromEntries(
+              Object.entries(handlers).map(([name, fn]) => [
+                name,
+                typeof fn === "function"
+                  ? async (...args: unknown[]) => {
+                      const gate = doorGate;
+                      if (gate !== null && !(await gate)) {
+                        throw new Error("Display closed before door opened");
+                      }
+                      return (fn as (...callArgs: unknown[]) => unknown)(...args);
+                    }
+                  : fn,
+              ]),
+            ) as typeof handlers)
+          : handlers;
+        const gatedConfirm =
+          options.confirm === undefined
+            ? undefined
+            : hidden
+              ? async (...args: Parameters<NonNullable<typeof options.confirm>>) => {
+                  const gate = doorGate;
+                  if (gate !== null && !(await gate)) {
+                    return false;
+                  }
+                  return options.confirm!(...args);
+                }
+              : options.confirm;
         const opening = createBridge({
           config,
           display: {
@@ -1174,8 +1281,8 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
             title: mount.title,
             ...(mount.instance === undefined ? {} : { instance: mount.instance }),
           },
-          handlers,
-          ...(options.confirm === undefined ? {} : { confirm: options.confirm }),
+          handlers: gatedHandlers,
+          ...(gatedConfirm === undefined ? {} : { confirm: gatedConfirm }),
           ...(consent === undefined ? {} : { consent }),
           ...(options.show === undefined ? {} : { show: options.show }),
           ...(options.cached === undefined ? {} : { cached: options.cached }),
@@ -1259,8 +1366,12 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
                   connection?.hostContextChanged(hostContext());
                 }
               }
-              emit("initialized", undefined);
-              tellPage();
+              if (doorPending) {
+                pendingInitialized = true;
+              } else {
+                emit("initialized", undefined);
+                tellPage();
+              }
             }
           },
           ...(mount.document === undefined ? {} : { document: mount.document }),
@@ -1269,6 +1380,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         for (const [name, args] of replay) {
           (opened as unknown as Record<string, (...each: unknown[]) => unknown>)[name]?.(...args);
         }
+        return navigatedAway;
       };
 
       const run = () => {
