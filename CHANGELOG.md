@@ -4,6 +4,13 @@
 section); the reasons for every change are in [docs/DECISIONS.md](docs/DECISIONS.md), by the
 P-numbers below.
 
+## 0.24.0
+
+- **Parallel external script preloading** (P161, #178). Before executing author `<script src>` tags sequentially in `runScripts`, the shell now injects `<link rel="preload" as="script">` (and `<link rel="modulepreload">` for `type="module"`) for all stripped external scripts so the browser fetches them concurrently while preserving exact DOM order and browser-parser trust boundaries (`DOMParser` + strip unchanged). Capturing `error` events from synthetic preload links are swallowed on a shell-private `WeakSet` so author `<script>` error reporting is unchanged.
+- **Deterministic daily-bucket SIV sealed subresource paths** (P083 amended, P161, #178). For revocable sessions with `sessionLifetimeSeconds >= 86400` (24h, e.g. 48h), sealed subresource URLs derive a deterministic SIV nonce per UTC day bucket and serve `Cache-Control: private, max-age=86400, immutable` (while keeping 1h buckets for shorter sessions). Reopening the same artifact version within the UTC day reuses cached subresources instead of re-fetching under a fresh random URL, while preserving cryptographic path unlinkability across artifacts, versions, and UTC days.
+- **Hidden parallel-mount during door handoff** (P125 amended, P161, #178). `createHost` can now mount the content iframe hidden (`visibility: hidden; pointer-events: none`) in parallel with the door authorization fetch instead of waiting for the door round trip to finish first. All content-to-host messages and load outcomes are queued at a single chokepoint before the door answers: released in order on `open` (bounded by `HELD_MOST`), or discarded with the iframe torn down on `blocked` or error, ensuring hidden content can never trigger host UI, consent prompts, layout resizes, or events before authorization succeeds.
+- **For a host:** upgrade your content server (`@botiverse/porthole/server`) alongside or before your host bundle so daily-bucket sealed paths and hidden parallel-mount work end to end. `SHELL_RUNTIME` changed (its pinned hash, P145), while `annotate`, `find`, `use`, and `legacy` are unchanged. No isolation wall, CSP, sandbox flag, or gate weakened.
+
 ## 0.23.1
 
 - **Skip drawing annotation marks on hidden elements** (#176). `draw()` in `ANNOTATE_RUNTIME` now
