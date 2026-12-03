@@ -1701,11 +1701,43 @@ describe("after the security review of 0.6.0's first cut", () => {
     expect((await fetchAt(app, `${first.base}data.json`, own)).status).toBe(401);
     expect((await fetchAt(app, `${renewed.base}data.json`, own)).status).toBe(401);
 
-    // Short sessions (< 24h, e.g. 600s untracked login) are never extended past their cap.
+    // Short sessions (< 24h, e.g. 600s untracked login or 23h session) keep exact original P083
+    // behavior: standalone lifetime capped at 1h (min(expiresAt, now + 1h)), renewed hourly.
     const short = await openFor("ada", "short-1", 600);
     expect(short.expires - Date.now()).toBeLessThanOrEqual(600_000);
     vi.setSystemTime(Date.now() + 601_000);
     expect((await fetchAt(app, `${short.base}data.json`, own)).status).toBe(401);
+
+    const subDay = await openFor("ada", "subday-23h", 23 * 3_600);
+    expect(subDay.expires - Date.now()).toBeGreaterThan(3_590_000);
+    expect(subDay.expires - Date.now()).toBeLessThanOrEqual(3_600_000);
+    vi.setSystemTime(Date.now() + 3_700_000);
+    expect((await fetchAt(app, subDay.base, navigate)).status).toBe(401);
+    expect((await fetchAt(app, `${subDay.base}data.json`, own)).status).toBe(200);
+    const subDayRenewed = (await (
+      await fetchAt(app, `${subDay.base}__porthole/renew`, own)
+    ).json()) as { base: string; expires: number };
+    expect(subDayRenewed.base).not.toBe(subDay.base);
+    expect(subDayRenewed.expires - Date.now()).toBeLessThanOrEqual(3_600_000);
+    expect((await fetchAt(app, subDayRenewed.base, navigate)).status).toBe(200);
+
+    // 23:30 UTC open: a 24h grant (86400s) yields 1.5h until Day+1 01:00 UTC (at 01:05 ownLoad is 401);
+    // a 48h grant (2 * 86400s) guarantees >= 25h across UTC midnight and renews cleanly at 00:55 UTC.
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 23, 30, 0));
+    const oneDayLate = await openFor("ada", "late-24h", 86_400);
+    const twoDayLate = await openFor("ada", "late-48h", 2 * 86_400);
+    expect(oneDayLate.expires).toBe(Date.UTC(2026, 11, 11, 1, 0, 0));
+    expect(twoDayLate.expires).toBe(Date.UTC(2026, 11, 11, 1, 0, 0));
+    vi.setSystemTime(Date.UTC(2026, 11, 11, 0, 55, 0));
+    const twoDayRenewed = (await (
+      await fetchAt(app, `${twoDayLate.base}__porthole/renew`, own)
+    ).json()) as { base: string; expires: number };
+    expect(twoDayRenewed.base).not.toBe(twoDayLate.base);
+    expect(twoDayRenewed.expires).toBe(Date.UTC(2026, 11, 12, 1, 0, 0));
+    vi.setSystemTime(Date.UTC(2026, 11, 11, 1, 5, 0));
+    expect((await fetchAt(app, `${oneDayLate.base}data.json`, own)).status).toBe(401);
+    expect((await fetchAt(app, `${twoDayLate.base}data.json`, own)).status).toBe(200);
+    expect((await fetchAt(app, twoDayRenewed.base, navigate)).status).toBe(200);
   });
 
   it("a tab: a subresource without a session is refused with no state; only a page opening begins an entry", async () => {

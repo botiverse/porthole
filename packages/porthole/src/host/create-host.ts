@@ -30,7 +30,7 @@ import {
 import type { HostFunctionBridge } from "../bridge/types.ts";
 import { compile } from "../compile/compile.ts";
 import { servesFiles } from "../files/paths.ts";
-import { pagesOfSet } from "./pages-of-set.ts";
+import { HELD_MOST, pagesOfSet } from "./pages-of-set.ts";
 import { declaredCapabilities, effectiveGates } from "../compile/policy.ts";
 import { isRefused } from "../bridge/refusal.ts";
 import { capabilitySpec } from "../config/capabilities.ts";
@@ -254,11 +254,11 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
       let outcomeWatch: OutcomeWatch | null = null;
       let door: { readonly frame: DoorSurface; readonly watch: DoorWatch } | null = null;
       // Parallel-mount state (P125): while the door has not answered `open`, the content frame
-      // loads hidden; `initialized`, `loaded`, `navigatedAway`, and host handlers wait for `open`,
-      // and a door block tears everything down without ever revealing a pixel.
+      // loads hidden and every message/load from it is queued at one chokepoint (nothing reaches
+      // the bridge, consent, show, resize, or any host event); opening flushes the queue in FIFO
+      // order, and a door block discards the queue and tears down both frames unseen.
       let doorPending = false;
-      let doorGate: Promise<boolean> | null = null;
-      let settleDoorGate: ((opened: boolean) => void) | null = null;
+      let flushDoorSurface: (() => void) | null = null;
       let pendingOutcome: FrameOutcome | null = null;
       let pendingInitialized = false;
       let pendingNavigatedAway = false;
@@ -1029,19 +1029,12 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         door = null;
       };
 
-      const releaseDoorGate = (opened: boolean) => {
-        const settle = settleDoorGate;
-        settleDoorGate = null;
-        doorGate = null;
-        settle?.(opened);
-      };
-
       const stop = () => {
         doorPending = false;
+        flushDoorSurface = null;
         pendingOutcome = null;
         pendingInitialized = false;
         pendingNavigatedAway = false;
-        releaseDoorGate(false);
         // A run that ran a page with storage of its own making and never heard it used: no (P111).
         if (bridge !== null && handshaken && !storageTold && compiled.shell?.storage === "memory") {
           emit("storage", { used: false });
@@ -1098,9 +1091,6 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         const frame = platform.createDoor(container, { url: source.door });
         if (parallel) {
           doorPending = true;
-          doorGate = new Promise<boolean>((resolve) => {
-            settleDoorGate = resolve;
-          });
         }
         let handleNavigatedAway: (() => void) | null = null;
         const watch = watchDoor({
@@ -1114,7 +1104,9 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
             }
             doorPending = false;
             surface?.setVisible?.(true);
-            releaseDoorGate(true);
+            const flush = flushDoorSurface;
+            flushDoorSurface = null;
+            flush?.();
             if (pendingInitialized) {
               pendingInitialized = false;
               emit("initialized", undefined);
@@ -1189,9 +1181,112 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         // url-mode app's frame navigates as the app does (its entry page, then the app): never
         // started again.
         const mounted = mount.instance?.document;
+        // Single chokepoint while the door is pending (P125 parallel-mount): queue every incoming
+        // message and load event from the hidden content frame BEFORE pagesOfSet, watchOutcome, or
+        // the bridge see it, so nothing reaches consent, show, resize, page, annotations, or any
+        // host event until the door answers `open`.
+        const gated: Surface = hidden
+          ? (() => {
+              const heldMessages: unknown[] = [];
+              let heldLoads = 0;
+              const messageListeners = new Set<(message: unknown) => void>();
+              const loadListeners = new Set<() => void>();
+              let closed = false;
+              let released = false;
+              const deliverMessage = (message: unknown) => {
+                for (const listener of Array.from(messageListeners)) {
+                  if (closed) {
+                    return;
+                  }
+                  listener(message);
+                }
+              };
+              const deliverLoad = () => {
+                for (const listener of Array.from(loadListeners)) {
+                  if (closed) {
+                    return;
+                  }
+                  listener();
+                }
+              };
+              const unlisten = framed.transport.listen((message) => {
+                if (closed) {
+                  return;
+                }
+                if (!released) {
+                  if (heldMessages.length < HELD_MOST) {
+                    heldMessages.push(message);
+                  }
+                  return;
+                }
+                deliverMessage(message);
+              });
+              const unload = framed.onLoad(() => {
+                if (closed) {
+                  return;
+                }
+                if (!released) {
+                  heldLoads += 1;
+                  return;
+                }
+                deliverLoad();
+              });
+              flushDoorSurface = () => {
+                if (closed || released) {
+                  return;
+                }
+                released = true;
+                for (const message of heldMessages.splice(0)) {
+                  if (closed) {
+                    return;
+                  }
+                  deliverMessage(message);
+                }
+                const loadsToReplay = heldLoads;
+                heldLoads = 0;
+                for (let i = 0; i < loadsToReplay; i += 1) {
+                  if (closed) {
+                    return;
+                  }
+                  deliverLoad();
+                }
+              };
+              const teardown = () => {
+                closed = true;
+                heldMessages.length = 0;
+                heldLoads = 0;
+                messageListeners.clear();
+                loadListeners.clear();
+                unlisten();
+                unload();
+              };
+              return {
+                ...framed,
+                transport: {
+                  send: (message) => framed.transport.send(message),
+                  listen: (listener) => {
+                    messageListeners.add(listener);
+                    return () => messageListeners.delete(listener);
+                  },
+                  close: () => {
+                    teardown();
+                    framed.transport.close();
+                  },
+                },
+                onLoad: (listener) => {
+                  loadListeners.add(listener);
+                  return () => loadListeners.delete(listener);
+                },
+                destroy: () => {
+                  teardown();
+                  framed.destroy();
+                },
+              };
+            })()
+          : framed;
         const created = speaks
           ? pagesOfSet({
-              surface: framed,
+              surface: gated,
               set:
                 servesFiles(config) && mounted?.kind === "artifact"
                   ? { id: mounted.id, version: mounted.version }
@@ -1206,7 +1301,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
                 }
               },
             })
-          : framed;
+          : gated;
         surface = created;
         const watch = watchOutcome({
           surface: created,
@@ -1215,9 +1310,7 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
           timeoutMs: timeLeft,
           onOutcome: (outcome) => {
             if (doorPending) {
-              if (outcome.state === "loaded") {
-                pendingOutcome = outcome;
-              }
+              pendingOutcome = outcome;
               return;
             }
             emit("outcome", outcome);
@@ -1244,36 +1337,6 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
         // The host's access at issue says who is viewing (P087); else the mount's word.
         const viewer =
           (source.kind === "url" ? source.viewer : undefined) ?? mountViewer ?? undefined;
-        // While the door is pending in parallel-mount, hold host capability calls and confirm UI
-        // until the door opens; a blocked door cancels them before any handler runs.
-        const gatedHandlers = hidden
-          ? (Object.fromEntries(
-              Object.entries(handlers).map(([name, fn]) => [
-                name,
-                typeof fn === "function"
-                  ? async (...args: unknown[]) => {
-                      const gate = doorGate;
-                      if (gate !== null && !(await gate)) {
-                        throw new Error("Display closed before door opened");
-                      }
-                      return (fn as (...callArgs: unknown[]) => unknown)(...args);
-                    }
-                  : fn,
-              ]),
-            ) as typeof handlers)
-          : handlers;
-        const gatedConfirm =
-          options.confirm === undefined
-            ? undefined
-            : hidden
-              ? async (...args: Parameters<NonNullable<typeof options.confirm>>) => {
-                  const gate = doorGate;
-                  if (gate !== null && !(await gate)) {
-                    return false;
-                  }
-                  return options.confirm!(...args);
-                }
-              : options.confirm;
         const opening = createBridge({
           config,
           display: {
@@ -1281,8 +1344,8 @@ export function createHost<C extends AdapterConnection = ShellConnection>(
             title: mount.title,
             ...(mount.instance === undefined ? {} : { instance: mount.instance }),
           },
-          handlers: gatedHandlers,
-          ...(gatedConfirm === undefined ? {} : { confirm: gatedConfirm }),
+          handlers,
+          ...(options.confirm === undefined ? {} : { confirm: options.confirm }),
           ...(consent === undefined ? {} : { consent }),
           ...(options.show === undefined ? {} : { show: options.show }),
           ...(options.cached === undefined ? {} : { cached: options.cached }),

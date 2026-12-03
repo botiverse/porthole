@@ -154,11 +154,14 @@ export const webPlatform: PlatformHost = {
     frame.setAttribute("loading", "eager");
     frame.dataset.portholeDoor = "";
     Object.assign(frame.style, {
-      display: "block",
+      position: "fixed",
+      top: "0",
+      left: "0",
       width: "0",
       height: "0",
       border: "0",
       visibility: "hidden",
+      pointerEvents: "none",
     });
     frame.src = spec.url;
     const loaded = new Set<() => void>();
@@ -167,7 +170,7 @@ export const webPlatform: PlatformHost = {
         listener();
       }
     });
-    container.append(frame);
+    (container.ownerDocument.body ?? container).append(frame);
     const view = container.ownerDocument.defaultView ?? window;
     const transport = postMessageTransport(() => frame.contentWindow, "null", view);
     return {

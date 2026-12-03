@@ -75,8 +75,10 @@ const FILES_PREFIX = "/__porthole/f/";
 const ASSET_ROUTE = /^\/_blob\/([0-9a-f]{32})$/u;
 /** The same, under a frame's sealed files' address (P091): `<base>__porthole/blob/<id>`. */
 const SEALED_ASSET = /^\/__porthole\/blob\/([0-9a-f]{32})$/u;
+/** Standalone lifetime for `< 24 h` sessions (original P083): 1 hour, renewed hourly. */
+const FILES_ADDRESS_MS = 3_600_000;
 /**
- * Daily UTC cache bucket for a sealed files' address (P083 amendment): opens of the same
+ * Daily UTC cache bucket for `>= 24 h` sessions (P083/P161): opens of the same
  * `(instance, viewer, subject)` within one 24-hour bucket share one deterministic SIV address so
  * immutable subresources hit the browser's private HTTP cache across re-opens.
  */
@@ -1036,6 +1038,7 @@ export function createServer(options: ServerOptions): PortholeServer {
       ...(session.a === 1 ? { anonymous: true } : {}),
       ...(typeof session.s === "string" ? { subject: session.s } : {}),
       ...(embed ? { embed: true as const } : {}),
+      ...(session.b === 1 ? { bucketed: true as const } : {}),
     };
   }
 
@@ -1064,30 +1067,40 @@ export function createServer(options: ServerOptions): PortholeServer {
    * for this origin and the host's check lets it in; every path under it is the same version's.
    */
   /**
-   * A files' address for an access (P083, amended): sealed deterministically (SIV) on a 24-hour
-   * UTC bucket + 1-hour grace so re-opens within the day share one address and hit browser cache.
-   * For grants shorter than one day (e.g. untracked sessions), `e` stays strictly bounded by
-   * `access.expiresAt` and is never extended. On renewal (`sessionMs === undefined`), `e` stays
-   * the session's fixed end while `x` advances only once the clock crosses into the next bucket.
+   * A files' address for an access (P083, amended by P161):
+   * - For `>= 24 h` sessions (ticket with `sessionMs >= FILES_BUCKET_MS`, or renewal of a `bucketed`
+   *   access): sealed deterministically (SIV) on a 24-hour UTC bucket + 1-hour midnight grace so
+   *   same-day re-opens share one URL and hit browser cache; same-bucket renewals return the same URL.
+   * - For `< 24 h` sessions: exact original P083 semantics — standalone lifetime capped at
+   *   `min(access.expiresAt, now + 1h)`, renewed hourly, never extended.
    */
   async function sealFiles(
     access: Access,
     sessionMs?: number,
   ): Promise<{ readonly base: string; readonly expires: number }> {
     const now = Date.now();
-    const bucketStart = Math.floor(now / FILES_BUCKET_MS) * FILES_BUCKET_MS;
-    const bucketEnd = bucketStart + FILES_BUCKET_MS;
-    const sessionEnd =
-      sessionMs !== undefined && sessionMs >= FILES_BUCKET_MS
-        ? bucketStart +
-          Math.min(
-            Math.floor(sessionMs / FILES_BUCKET_MS),
-            Math.floor(MAX_SESSION_SECONDS / 86_400),
-          ) *
-            FILES_BUCKET_MS +
-          FILES_GRACE_MS
-        : access.expiresAt;
-    const expires = Math.min(sessionEnd, bucketEnd + FILES_GRACE_MS);
+    const bucketed =
+      sessionMs !== undefined ? sessionMs >= FILES_BUCKET_MS : access.bucketed === true;
+    let sessionEnd: number;
+    let expires: number;
+    if (bucketed) {
+      const bucketStart = Math.floor(now / FILES_BUCKET_MS) * FILES_BUCKET_MS;
+      const bucketEnd = bucketStart + FILES_BUCKET_MS;
+      sessionEnd =
+        sessionMs !== undefined
+          ? bucketStart +
+            Math.min(
+              Math.floor(sessionMs / FILES_BUCKET_MS),
+              Math.floor(MAX_SESSION_SECONDS / 86_400),
+            ) *
+              FILES_BUCKET_MS +
+            FILES_GRACE_MS
+          : access.expiresAt;
+      expires = Math.min(sessionEnd, bucketEnd + FILES_GRACE_MS);
+    } else {
+      sessionEnd = access.expiresAt;
+      expires = Math.min(access.expiresAt, now + FILES_ADDRESS_MS);
+    }
     const token = await keys.seal({
       i: access.instance,
       w: access.viewer,
@@ -1096,6 +1109,7 @@ export function createServer(options: ServerOptions): PortholeServer {
       ...(access.anonymous === true ? { a: 1 } : {}),
       ...(access.subject === undefined ? {} : { s: access.subject }),
       ...(access.embed === true ? { m: 1 } : {}),
+      ...(bucketed ? { b: 1 } : {}),
     });
     return { base: `${FILES_PREFIX}${token}/`, expires };
   }

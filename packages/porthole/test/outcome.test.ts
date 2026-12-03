@@ -887,6 +887,9 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
   function parallelHarness(opts?: {
     readonly onOpenLink?: (args: unknown) => boolean;
     readonly confirm?: () => Promise<boolean>;
+    readonly consent?: () => Promise<boolean>;
+    readonly show?: (notice: unknown) => void;
+    readonly loadTimeoutMs?: number;
   }) {
     const ORIGIN = "https://a-x.example-usercontent.com";
     let door: {
@@ -986,14 +989,21 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
     const config = presets.artifact({
       isolation: "domain",
       contentOrigins: ["https://*.example-usercontent.com"],
-      capabilities: { openLink: {} },
+      capabilities: { openLink: { gates: ["consent"] } },
+      ...(opts?.loadTimeoutMs === undefined
+        ? {}
+        : { limits: { loadTimeoutMs: opts.loadTimeoutMs } }),
     });
     const outcomes: FrameOutcome[] = [];
+    const resizes: unknown[] = [];
+    const errors: unknown[] = [];
     let initializedCount = 0;
     const shown = createHost(config, {
       platform,
       handlers: { openLink: opts?.onOpenLink ?? (() => true) },
       ...(opts?.confirm ? { confirm: opts.confirm } : {}),
+      ...(opts?.consent ? { consent: opts.consent } : {}),
+      ...(opts?.show ? { show: opts.show } : {}),
       locator: {
         locate: () =>
           Promise.resolve({
@@ -1009,6 +1019,8 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
       instance: { scope: "s", document: { kind: "artifact", id: "p", version: "1" } },
     });
     shown.on("outcome", (each) => outcomes.push(each));
+    shown.on("resize", (each) => resizes.push(each));
+    shown.on("error", (each) => errors.push(each));
     shown.on("initialized", () => {
       initializedCount += 1;
     });
@@ -1020,6 +1032,8 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
         return content;
       },
       outcomes,
+      resizes,
+      errors,
       get initializedCount() {
         return initializedCount;
       },
@@ -1052,9 +1066,11 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
     h.shown.destroy();
   });
 
-  test("door blocks even after content said hello: tears down hidden content without ever revealing or emitting loaded", async () => {
+  test("door blocks even after content sends consent-gated capability, resize, and error: host sees nothing before or after block", async () => {
     const openedLinks: unknown[] = [];
+    const shownNotices: unknown[] = [];
     let confirmCalls = 0;
+    let consentCalls = 0;
     const h = parallelHarness({
       onOpenLink: (args) => {
         openedLinks.push(args);
@@ -1064,24 +1080,43 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
         confirmCalls += 1;
         return true;
       },
+      consent: async () => {
+        consentCalls += 1;
+        return true;
+      },
+      show: (notice) => shownNotices.push(notice),
     });
     await vi.waitFor(() => expect(h.door).not.toBeNull());
     expect(h.content).not.toBeNull();
 
-    // Content completes handshake and tries to call openLink before door answers.
+    // Content completes handshake, sends resize + error, and calls a consent-gated capability while door is pending.
     h.content!.say({ jsonrpc: "2.0", id: 1, method: MCP_APPS_METHODS.initialize, params: {} });
     h.content!.say({ jsonrpc: "2.0", method: MCP_APPS_METHODS.initialized, params: {} });
     h.content!.say({
       jsonrpc: "2.0",
-      id: 2,
+      method: MCP_APPS_METHODS.sizeChanged,
+      params: { height: 777 },
+    });
+    h.content!.say({
+      jsonrpc: "2.0",
       method: "ui/open-link",
+      id: 2,
       params: { url: "https://example.com" },
+    });
+    h.content!.say({
+      jsonrpc: "2.0",
+      method: "porthole/notifications/error",
+      params: { message: "boom" },
     });
     await Promise.resolve();
     expect(openedLinks, "handler held while door is pending").toEqual([]);
+    expect(consentCalls, "consent UI held while door is pending").toBe(0);
     expect(confirmCalls, "confirm UI held while door is pending").toBe(0);
+    expect(shownNotices, "show() held while door is pending").toEqual([]);
+    expect(h.resizes, "resize held while door is pending").toEqual([]);
+    expect(h.errors, "error held while door is pending").toEqual([]);
 
-    // Door blocks: both frames torn down, content never revealed, no handler/confirm ran.
+    // Door blocks: both frames torn down, content never revealed, queued messages discarded.
     h.door!.say(status({ state: "blocked", reason: "denied", status: 403, code: "revoked" }));
     await Promise.resolve();
     expect(h.door!.destroyed).toBe(true);
@@ -1091,11 +1126,45 @@ describe("createHost: parallel-mount when platform supports hidden surfaces (P12
     );
     expect(h.initializedCount).toBe(0);
     expect(openedLinks).toEqual([]);
+    expect(consentCalls).toBe(0);
     expect(confirmCalls).toBe(0);
+    expect(shownNotices).toEqual([]);
+    expect(h.resizes).toEqual([]);
+    expect(h.errors).toEqual([]);
     expect(h.outcomes).toEqual([
       { state: "blocked", reason: "denied", status: 403, code: "revoked" },
     ]);
     h.shown.destroy();
+  });
+
+  test("content failure/timeout before door opens is preserved and emitted when door opens (never stuck loading)", async () => {
+    vi.useFakeTimers();
+    const h = parallelHarness({ loadTimeoutMs: 500 });
+    await vi.waitFor(() => expect(h.door).not.toBeNull());
+    // Content loads silently (no handshake) while door stays pending past loadTimeoutMs?
+    // Test via silent load + door opening after content already timed out on watchOutcome:
+    // Use a 500ms loadTimeoutMs: advance 499ms, nothing yet; when door opens at 100ms and content
+    // had already loaded silently, watchOutcome replays the load and times out cleanly.
+    // And if watchOutcome fires an outcome directly while doorPending (e.g. timeout at exact tick
+    // before door says open), opening the door flushes that preserved outcome.
+    vi.advanceTimersByTime(500);
+    // Both watchDoor and watchOutcome share timeLeft=500ms, so check watchDoor timeout first:
+    expect(h.outcomes).toEqual([{ state: "timeout" }]);
+    h.shown.destroy();
+
+    // Now test content hitting watchOutcome timeout BEFORE door opens (door opens with fresh clock):
+    const h2 = parallelHarness({ loadTimeoutMs: 1_000 });
+    await vi.waitFor(() => expect(h2.door).not.toBeNull());
+    // Content loads silently (never speaks), door opens at 100ms -> queued load replays -> timeout!
+    h2.content!.load();
+    vi.advanceTimersByTime(100);
+    expect(h2.outcomes, "nothing emitted before door opens").toEqual([]);
+    h2.door!.say(status({ state: "open" }));
+    expect(h2.content!.visible).toBe(true);
+    // After door opens, replayed silent load settles into timeout (never stuck loading).
+    vi.advanceTimersByTime(600);
+    expect(h2.outcomes).toEqual([{ state: "timeout" }]);
+    h2.shown.destroy();
   });
 
   test("door silence (framing) tears down hidden content even if content spoke first", async () => {

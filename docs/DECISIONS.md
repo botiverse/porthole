@@ -6978,9 +6978,13 @@ frame opened together, the door's `blocked` winning even after `loaded`, door si
 default before either is chosen. It is a later commit; nothing of the server or the wire changes for
 it. *(Shipped 2026-12-03 in P161 for platforms setting `supportsHiddenSurface: true` — including
 `webPlatform`: the content frame mounts hidden and inert (`visibility: hidden`, `opacity: 0`,
-`pointer-events: none`, `inert`, `aria-hidden="true"`) in parallel with the door, holds
-`initialized`, `loaded`, and host capability handlers until the door answers `open`, and tears down
-unseen if the door answers `blocked`, `framing`, or `timeout`.)*
+`pointer-events: none`, `inert`, `aria-hidden="true"`) in parallel with the door, queues every
+incoming content message and load event at a single surface chokepoint so nothing reaches the
+bridge, `consent`, `show`, `resize`, `page`, or any host event until the door answers `open`, and
+tears down unseen if the door answers `blocked`, `framing`, or `timeout`. Accepted residual: before
+the door answers `blocked`, the hidden content frame's scripts already ran, so actions that do not
+cross the host boundary — such as CSP-allowed network requests or audio if autoplay is permitted —
+can still occur.)*
 
 **Revisit when** a host needs a later block told in a display with files (then: start it again on a
 dropped status, its next run's first door says it), url mode gets a shell of Porthole's on the app's
@@ -10461,25 +10465,39 @@ measurements justify `parse5`):
    `HMAC-SHA256(secret, "porthole/files-iv")` and computes a synthetic 96-bit IV as
    `HMAC-SHA256(sealIvKey, "porthole/files-siv\0" + canonicalJson(value)).subarray(0, 12)` over the
    canonical plaintext (keeping `viewer` and `subject` inside the plaintext so different viewers
-   never share an address). `sealFiles` quantizes grants with `sessionSeconds >= 86_400` onto a
-   24-hour UTC bucket + 1-hour midnight grace (standalone lifetime changes from 1 hour to up to
-   25 hours; grants shorter than 24 hours remain strictly capped at `access.expiresAt`). Same-bucket
-   calls to `__porthole/renew` return the identical address without rotating `history.replaceState`
-   or busting cache; once `renew` returns `expires <= lastExpires`, the shell stops polling. Entry
-   HTML remains `no-store` / `private, no-cache`, and every file request still runs the host's live
-   `authorize` check (P050).
+   never share an address).
+   - Grants with `sessionSeconds < 86_400` keep exact original P083 semantics unchanged: standalone
+     lifetime is capped at `min(access.expiresAt, now + 1h)`, renewed hourly.
+   - Grants with `sessionSeconds >= 86_400` (`b: 1`) are quantized onto a 24-hour UTC bucket +
+     1-hour midnight grace (standalone lifetime becomes 1–25 hours depending on UTC time of day;
+     a `sessionSeconds = 86_400` grant opened at 23:30 UTC ends at 01:00 UTC next day, so hosts
+     that want at least 24 hours across UTC midnight — such as Raft, granting `172_800` / 48 h —
+     grant two or more days). Same-bucket calls to `__porthole/renew` return the identical address
+     without rotating `history.replaceState` or busting cache; once `renew` returns
+     `expires <= lastExpires`, the shell stops polling. Once `e` expires, subresource requests
+     return 401 and the user/host recovers by re-opening or reloading from the host app, which
+     mints a fresh ticket. Entry HTML remains `no-store` / `private, no-cache`, and every file
+     request still runs the host's live `authorize` check (P050).
 3. **Hidden parallel-mount (amends P125; `src/platform/types.ts`, `src/platform/web.ts`,
    `src/host/create-host.ts`).** Platforms that implement `SurfaceSpec.hidden` and
-   `Surface.setVisible` advertise `supportsHiddenSurface: true` (`webPlatform` sets it). On those
-   platforms, `createHost` mounts the content iframe hidden and non-interactive (`visibility: hidden`,
-   `opacity: 0`, `pointer-events: none`, `inert`, `aria-hidden="true"`, `tabindex="-1"`, retaining
-   full layout dimensions so loading proceeds at full priority) in parallel with the door frame.
-   `initialized`, `loaded`, `navigatedAway`, host capability handlers, and `confirm` prompts are held
-   until the door answers `open`, at which point the door is destroyed, the content frame is
-   revealed, and held events flush. If the door answers `blocked`, `framing`, or `timeout` — even
-   after content finished its handshake — both frames are torn down immediately so the user never
-   sees a painted pixel and no host handler or confirmation runs. Platforms without
-   `supportsHiddenSurface` keep the sequential door-first fallback.
+   `Surface.setVisible` advertise `supportsHiddenSurface: true` (`webPlatform` sets it, and appends
+   the hidden 0×0 door iframe to `document.body` so adopter frame containers never hold two iframes
+   simultaneously). On those platforms, `createHost` mounts the content iframe hidden and
+   non-interactive (`visibility: hidden`, `opacity: 0`, `pointer-events: none`, `inert`,
+   `aria-hidden="true"`, `tabindex="-1"`, retaining full layout dimensions so loading proceeds at
+   full priority) in parallel with the door frame, and wraps the content surface in a single
+   chokepoint that queues every incoming message and load event until the door answers `open`.
+   Nothing reaches the bridge (`consent`, `confirm`, `show`, `handlers`, `resize`, `error`,
+   `refused`, `muted`), `pagesOfSet`, `annotations`, `find`, `storage`, or host events while the
+   door is pending; any content outcome (including failure/timeout) is preserved until the door
+   opens. When the door answers `open`, the door is destroyed, the content frame is revealed, and
+   queued messages/loads and any preserved outcome flush in order. If the door answers `blocked`,
+   `framing`, or `timeout` — even after content ran — the queue is discarded and both frames are
+   torn down immediately so the user never sees a painted pixel or any host UI. Accepted residual:
+   scripts inside the hidden content frame run while the door is in flight, so actions that do not
+   cross the host boundary (CSP-allowed network requests, or audio if autoplay is permitted) can
+   occur before a blocked door tears the frame down. Platforms without `supportsHiddenSurface` keep
+   the sequential door-first fallback.
 
 **Compatibility.** Backward-compatible with existing sealed tokens (`unseal` still reads the 12-byte
 IV prefix + AES-GCM ciphertext) and custom `PlatformHost` implementations. Updates `SHELL_RUNTIME`
