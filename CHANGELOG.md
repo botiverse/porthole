@@ -4,6 +4,11 @@
 section); the reasons for every change are in [docs/DECISIONS.md](docs/DECISIONS.md), by the
 P-numbers below.
 
+## 0.24.2
+
+- **Safari / iOS < 16.4 compatibility in `bridge/unseen` and post-build lookbehind guard** (#182). Replaces all regex lookbehinds in `src/bridge/unseen.ts` (`EMOJI_PARTS`, `SHAPING_JOINERS`, `EMOJI_SELECTORS`, `LETTER_JOINERS`) with per-code-point neighbor predicates so importing Porthole on Safari / iOS before 16.4 no longer fails with a module-wide `SyntaxError`. Tests `UNSEEN_ONE` anchored one code point at a time over `Array.from(text)` so WebKit before Safari 16.4 does not retry unanchored `/u` searches at the trailing surrogate of astral emoji (`\p{Cs}`). Adds `scripts/check-no-lookbehind.ts` to the build and `test:bundle`, rejecting regex lookbehinds in emitted `dist/**/*.js`, embedded browser scripts, and bundled entry outputs.
+- **For a host:** drop-in patch upgrade over `0.24.1`; no host API, wire protocol, CSP, sandbox, or `SHELL_RUNTIME` hash change.
+
 ## 0.24.1
 
 - **Reuse ticket `authorize` allow on bucketed sealed subresources and evict on denial** (#180). For bucketed (`>= 24 h`) sessions where `sealFiles` seals a bucket-aligned `sessionEnd` different from the ticket's `access.expiresAt`, `serveAccess` now shares the ticket open's fresh `{ allow: true }` `answers` cache entry (keeping its original `until`) under `sealed.sessionEnd` so immediate subresources avoid a redundant `authorize.check` round trip within `ttlSeconds`. New ticket opens still check live against `now + sessionMs`, and any live denial in `refusalOf` evicts cached `answers` entries for the same `(instanceKey, viewer, subject, embed)` so revoked frames stop serving subresources immediately.
