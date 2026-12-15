@@ -14,6 +14,7 @@ import { builtinModules, isBuiltin } from "node:module";
 import { build } from "esbuild";
 import { rolldown } from "rolldown";
 import { parseSync } from "rolldown/utils";
+import { scanSourceForLookbehind } from "./check-no-lookbehind.ts";
 import type * as Check from "../src/check/index.ts";
 import type * as Conformance from "../src/conformance/index.ts";
 import type * as Core from "../src/index.ts";
@@ -209,6 +210,12 @@ for (const entry of entries) {
       `${entry.name} (rolldown) leaves loads for run time that a bundle doesn't have (expected ${JSON.stringify(expected)}):\n${loads.map((each) => `  ${each.form} at line ${each.line}: ${each.code}`).join("\n")}`,
     );
   }
+  const rolldownLookbehinds = scanSourceForLookbehind(code, `${entry.name} (rolldown)`);
+  if (rolldownLookbehinds.length > 0) {
+    problems.push(
+      `${entry.name} (rolldown) contains regex lookbehind (breaks Safari / iOS < 16.4):\n${rolldownLookbehinds.map((each) => `  ${each.file}:${each.line} [${each.kind}]: ${each.text}`).join("\n")}`,
+    );
+  }
   // A Worker's way: esbuild, for the browser-like runtimes (no Node builtins but the externals).
   if (!["./node", "./conformance", "./conformance/reporter"].includes(entry.name)) {
     const worker = await build({
@@ -231,6 +238,12 @@ for (const entry of entries) {
       if (workerLoads.length > 0) {
         problems.push(
           `${entry.name} (esbuild, Workers) leaves loads for run time:\n${workerLoads.map((each) => `  ${each.form} at line ${each.line}: ${each.code}`).join("\n")}`,
+        );
+      }
+      const workerLookbehinds = scanSourceForLookbehind(text, `${entry.name} (esbuild, Workers)`);
+      if (workerLookbehinds.length > 0) {
+        problems.push(
+          `${entry.name} (esbuild, Workers) contains regex lookbehind (breaks Safari / iOS < 16.4):\n${workerLookbehinds.map((each) => `  ${each.file}:${each.line} [${each.kind}]: ${each.text}`).join("\n")}`,
         );
       }
     }
