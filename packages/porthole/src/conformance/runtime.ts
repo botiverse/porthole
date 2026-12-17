@@ -597,6 +597,18 @@ export function defineRuntimeConformance(
         "open with a draft",
       );
       expect(typeof drafted === "boolean", "comments.open with a draft answers a boolean");
+      // Images (P162): the handler takes verified local images without refusing the field.
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const withImages = ok(
+        await as(handlers, viewers.view)("comments", {
+          anchor: { name: "slide-3" },
+          draft: "See attached",
+          images: [{ base64: pngBase64, name: "shot.png" }],
+        }),
+        "open with images",
+      );
+      expect(typeof withImages === "boolean", "comments.open with images answers a boolean");
     });
   }
   return cases;

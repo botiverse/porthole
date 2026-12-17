@@ -557,6 +557,76 @@ test.describe("a page reaches only what it declared, at its viewer's level (P086
     ).toEqual([{ anchor: { name: "card-2" }, draft: "Approved\n- [ ] tests" }]);
   });
 
+  test("comment draft images are verified from their bytes on the host: SVG, non-blobs and >4 images open no composer (P162)", async ({
+    page,
+  }) => {
+    const { frame, key } = await show(page, {
+      declaration: {},
+      viewer: { level: "view", id: "vic" },
+    });
+    const open = async (options: string) => {
+      await frame.evaluate(() => delete (window as unknown as { clicked?: unknown }).clicked);
+      return clicked(
+        frame,
+        `const comments = await porthole.use("comments"); return comments.open({ name: "item-a" }, ${options});`,
+      );
+    };
+    const refused = [
+      // SVG disguised with image/png Blob type must be refused by host magic-byte sniffing.
+      await open(
+        `{ images: [new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"], { type: "image/png" })] }`,
+      ),
+      // Plain text disguised as JPEG.
+      await open(`{ images: [new File(["hello"], "fake.jpg", { type: "image/jpeg" })] }`),
+      // Non-array images and non-Blob item.
+      await open(`{ images: "not-an-array" }`),
+      await open(`{ images: [42] }`),
+      // More than 4 images -> too_large.
+      await open(
+        `{ images: Array.from({ length: 5 }, () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])) }`,
+      ),
+    ];
+    expect(
+      refused.map((each) => (each as { code?: unknown }).code ?? "opened"),
+      "probe: invalid images read as not_allowed and >4 images read as too_large",
+    ).toEqual(["not_allowed", "not_allowed", "not_allowed", "not_allowed", "too_large"]);
+    expect(
+      (await runtimeCalls(page, key)).filter((each) => each.capability === "comments"),
+      "probe: no invalid or oversized image call reached the host's handler",
+    ).toEqual([]);
+    // Valid PNG File + WebP Uint8Array reach the host handler with sniffed MIME types and bytes.
+    await open(
+      `{ draft: "Check option A", images: [new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2])], "ref.png", { type: "application/octet-stream" }), new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 3])] }`,
+    );
+    const calls = (await runtimeCalls(page, key)).filter((each) => each.capability === "comments");
+    expect(calls, "valid images reached the composer handler").toHaveLength(1);
+    const args = calls[0]!.args as {
+      anchor: { name: string };
+      draft?: string;
+      images?: readonly { type: string; bytes: Uint8Array; name?: string }[];
+    };
+    expect(args.anchor).toEqual({ name: "item-a" });
+    expect(args.draft).toBe("Check option A");
+    expect(
+      args.images?.map((each) => ({
+        type: each.type,
+        bytes: Array.from(each.bytes),
+        name: each.name,
+      })),
+    ).toEqual([
+      {
+        type: "image/png",
+        bytes: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2],
+        name: "ref.png",
+      },
+      {
+        type: "image/webp",
+        bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 3],
+        name: undefined,
+      },
+    ]);
+  });
+
   test("comments are write-only: the composer opens when the page asks, with a click or without one, and content hears only that", async ({
     page,
   }) => {

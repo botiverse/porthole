@@ -21,14 +21,22 @@ interface PortholeCommentOptions {
    * characters, or a line or paragraph separator (U+2028, U+2029) is refused.
    */
   readonly draft?: string;
+  /**
+   * Images the composer starts with (at most 4, each at most 10 MiB, PNG, JPEG, WebP or GIF):
+   * the person sees every image in the app's composer and chooses whether to keep, drop, or
+   * send them. Never uploaded or posted without the person acting. Each item is a Blob/File
+   * (e.g. from paste or <input type="file">), an ArrayBuffer, or a typed array; the image's
+   * type is verified from its bytes (SVG and other types are refused).
+   */
+  readonly images?: readonly (Blob | ArrayBuffer | ArrayBufferView)[];
 }
 
 interface PortholeComments {
   /**
    * Opens the app's comment composer at the anchor (a name alone is { name }), starting with
-   * `options.draft` if given. The person writes and posts it in the app. Resolves true if the
-   * composer opened, false if it didn't (the app may refuse while the person is writing).
-   * Write-only: a page never reads comments. Level: view.
+   * `options.draft` and/or `options.images` if given. The person edits, keeps or drops images,
+   * and posts in the app. Resolves true if the composer opened, false if it didn't (the app may
+   * refuse while the person is writing). Write-only: a page never reads comments. Level: view.
    */
   open(anchor: PortholeCommentAnchor | string, options?: PortholeCommentOptions): Promise<boolean>;
 }

@@ -548,6 +548,122 @@ describe("the bridge holds a call to the declaration and the viewer's level (P08
     }
   });
 
+  test("comment draft images (P162): PNG, JPEG, WebP and GIF verified by magic bytes; SVG, bad payloads and >4 or >10 MiB refused before handler", async () => {
+    const asked: unknown[] = [];
+    const handlers: CapabilityHandlers = {
+      ...memoryRuntime().handlers,
+      comments: (args) => {
+        asked.push(args);
+        return true;
+      },
+    };
+    const { bridge } = bridgeOf(config, { viewer: viewer("view"), handlers });
+    const open = (args: unknown) => bridge.call("comments", args);
+    const toBase64 = (bytes: readonly number[]) =>
+      Buffer.from(Uint8Array.from(bytes)).toString("base64");
+
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1];
+    const jpeg = [0xff, 0xd8, 0xff, 0xe0, 0, 16];
+    const webp = [0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56];
+    const gif = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0];
+
+    // All four allowed image types in one call (max 4), including macOS screenshot U+202F space in name.
+    expect(
+      await open({
+        anchor: { name: "item-a" },
+        draft: "Reference shots",
+        images: [
+          { base64: toBase64(png), name: "Screenshot 2026-12-17 at 4.15.00\u202fPM.png" },
+          { base64: toBase64(jpeg) },
+          { base64: toBase64(webp), name: "ref.webp" },
+          { base64: toBase64(gif), name: "loop.gif" },
+        ],
+      }),
+    ).toEqual({ ok: true, value: true });
+    expect(asked).toHaveLength(1);
+    const received = asked[0] as {
+      anchor: { name: string };
+      draft?: string;
+      images?: readonly { type: string; bytes: Uint8Array; name?: string }[];
+    };
+    expect(received.anchor).toEqual({ name: "item-a" });
+    expect(received.draft).toBe("Reference shots");
+    expect(
+      received.images?.map((each) => ({
+        type: each.type,
+        len: each.bytes.length,
+        name: each.name,
+      })),
+    ).toEqual([
+      { type: "image/png", len: png.length, name: "Screenshot 2026-12-17 at 4.15.00\u202fPM.png" },
+      { type: "image/jpeg", len: jpeg.length, name: undefined },
+      { type: "image/webp", len: webp.length, name: "ref.webp" },
+      { type: "image/gif", len: gif.length, name: "loop.gif" },
+    ]);
+    expect(Array.from(received.images![0]!.bytes)).toEqual(png);
+
+    // Empty images array is valid and omitted from CommentRequest (ergonomic when an item has no images yet).
+    expect(await open({ anchor: { name: "item-b" }, draft: "Text only", images: [] })).toEqual({
+      ok: true,
+      value: true,
+    });
+    expect(asked[1]).toEqual({ anchor: { name: "item-b" }, draft: "Text only" });
+
+    // Images alone (no draft text) is valid.
+    expect(await open({ anchor: { name: "item-c" }, images: [{ base64: toBase64(png) }] })).toEqual(
+      {
+        ok: true,
+        value: true,
+      },
+    );
+    expect((asked[2] as { draft?: string; images?: unknown[] }).draft).toBeUndefined();
+    expect((asked[2] as { images?: unknown[] }).images).toHaveLength(1);
+
+    // More than 4 images -> too_large.
+    expect(
+      await open({
+        anchor: { name: "item-a" },
+        images: Array.from({ length: 5 }, () => ({ base64: toBase64(png) })),
+      }),
+    ).toMatchObject({ refusal: "too-large", reason: { code: "too_large" } });
+
+    // Single image past 10 MiB -> too_large (rejected before base64 decoding).
+    const oversizedBase64 = `${toBase64(png)}${"A".repeat(14_000_000)}`;
+    expect(
+      await open({ anchor: { name: "item-a" }, images: [{ base64: oversizedBase64 }] }),
+    ).toMatchObject({ refusal: "too-large", reason: { code: "too_large" } });
+
+    // SVG, HTML, random bytes, truncated WebP, empty base64, invalid base64, non-array, sparse array, bad name -> invalid.
+    const svgBase64 = Buffer.from(
+      "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+    ).toString("base64");
+    const htmlBase64 = Buffer.from("<!doctype html><html></html>").toString("base64");
+    const truncatedWebp = toBase64([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45]);
+    const sparse: unknown[] = [];
+    sparse[1] = { base64: toBase64(png) };
+    for (const badImages of [
+      null,
+      "not-an-array",
+      42,
+      [null],
+      ["raw-string"],
+      sparse,
+      [{ base64: "" }],
+      [{ base64: "not valid base64!!!" }],
+      [{ base64: svgBase64, name: "fake.png" }],
+      [{ base64: htmlBase64, name: "fake.jpg" }],
+      [{ base64: truncatedWebp, name: "short.webp" }],
+      [{ base64: toBase64(png), name: "../escape.png" }],
+      [{ base64: toBase64(png), name: "bad\u0007name.png" }],
+      [{ base64: toBase64(png), name: "   " }],
+    ]) {
+      expect(await open({ anchor: { name: "item-a" }, images: badImages })).toMatchObject({
+        refusal: "invalid",
+      });
+    }
+    expect(asked).toHaveLength(3);
+  });
+
   test("past a limit: too_large, before any handler", async () => {
     const small = everything({ limits: { maxFileBytes: 10, maxFiles: 2 } });
     const declaration = declared({ db: {}, artifact: {}, assets: {} });

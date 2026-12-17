@@ -571,9 +571,9 @@ handlers: {
   db: (args, { viewer, declared, instance, changed, signal }) => myApi.db(instance, viewer, args, declared?.rules, { changed, signal }),
   artifact: (args, { viewer, instance }) => myApi.artifact(instance, viewer, args),   // Refused("conflict") when base moved
   assets: (args, { viewer, instance }) => myApi.assets(instance, viewer, args),
-  // true if it opened; never over the person's own words or place (inUse). A page's draft: below.
-  comments: ({ anchor, draft }) =>
-    composer.inUse() ? false : draft === undefined ? composer.open(anchor) : openPageDraft(composer, anchor, draft),
+  // true if it opened; never over the person's own words, images or place (inUse). A page's draft/images: below.
+  comments: ({ anchor, draft, images }) =>
+    composer.inUse() ? false : draft === undefined && images === undefined ? composer.open(anchor) : openPageDraft(composer, anchor, draft, images),
 },
 // 5. The mount: this version's declaration within the artifact's current one; null for a page stored
 //    without one (required under a runtime). A stored declaration of the wrong shape is a problem to
@@ -618,9 +618,12 @@ function openPageDraft(composer, anchor, draft) {
 }
 ```
 
-Never replace, append to or retarget what the person wrote. Show the draft whole, as plain text,
-and the anchor's `label` and `quote` as isolated text (`<bdi>`, `dir="auto"`). Nothing one click
-away posts, submits or discards. The full list: THREAT_MODEL.md §7 "The app runtime".
+Never replace, append to or retarget what the person wrote or attached. Show the draft whole, as
+plain text, and every image thumbnail visibly (up to 4, never hidden behind `+N`) with a remove
+control; keep page-supplied images local in the composer and upload them **only** after the person
+acts (Send / Save Draft) past the 500 ms press guard (P162). Show the anchor's `label` and `quote`
+as isolated text (`<bdi>`, `dir="auto"`). Nothing one click away posts, submits or discards. The full
+list: THREAT_MODEL.md §7 "The app runtime".
 
 **Run the conformance cases** against your handlers (no browser). `api` is your own API for the
 same artifact, signed in as `viewer` with that person's real session: the cases past the bridge

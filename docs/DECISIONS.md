@@ -10512,3 +10512,48 @@ parallel script fetch verification + order preservation + same-day deterministic
 `leak/served/outcome.spec.ts` (real-browser MutationObserver proof that a blocked parallel-mount
 content iframe is torn down without ever becoming visible). Full three-engine CI (`ci.yml`) and
 negative controls run on the branch before merge.
+
+## P162 · 2026-12-17 · Comment draft images (`comments.open(anchor, { draft, images })`) · Accepted
+
+Amends P090 and P108. Interactive review pages (Raft's TasteLab-style review board,
+`#proj-workspace:#526`) let a reviewer paste or pick screenshots directly beside each option inside
+the page and then submit that item's comment. Previously `comments.open` carried text `draft` alone,
+forcing the reviewer to re-paste images inside the host's composer separately.
+
+**Decision.**
+1. **`comments.open(anchor, { draft, images })`.** `images` is an optional array of at most **4**
+   items (`MAX_COMMENT_IMAGES = 4`), each at most **10 MiB** (`MAX_COMMENT_IMAGE_BYTES = 10 MiB`),
+   accepting `Blob` (including `File`), `ArrayBuffer`, or `ArrayBufferView` in the page. An empty
+   array (`[]`) is valid and omitted from `CommentRequest`; non-arrays, sparse arrays, non-binary
+   items, empty (`0`-byte) items, and invalid file names are refused as `invalid`; more than 4 items
+   or any item past 10 MiB is refused as `too_large` before any handler runs.
+2. **Host-side magic-byte verification (never trust the page's MIME type).** The shell encodes each
+   image's bytes as base64 (preserving `File.name` when non-blank) after the click check (`P108`).
+   On the host, `parseCommentRequest` checks encoded length bounds before decoding, decodes the
+   first 12 bytes to sniff the magic header (`commentImageTypeOf`), and admits only **PNG, JPEG,
+   WebP, and GIF** (`COMMENT_IMAGE_TYPES`) — explicitly refusing SVG, HTML, and arbitrary bytes
+   before decoding the full payload or calling any handler. The host handler receives
+   `images?: readonly CommentImage[]` where each entry has `{ type, bytes: Uint8Array, name? }` with
+   the host-verified MIME type.
+3. **Host duties (extends P108 / P109 / THREAT_MODEL §6 & §7).**
+   - **Never upload on `comments.open`:** the host keeps page-supplied images as local, un-uploaded
+     files in the armed `fromPage` composer (revoking temporary object URLs on close/replace). Images
+     are uploaded and posted/saved **only after the person explicitly acts** (Send / Save Draft)
+     past the 500 ms press guard.
+   - **Show every image in full:** render all 1–4 thumbnails visibly in the composer with a clear
+     remove control on each (never hide images behind a `+N` counter before confirmation), so a
+     malicious page cannot smuggle an unseen image.
+   - **Never clobber the person's work:** extend P109's rule so `comments.open` never replaces or
+     appends to a composer where the person has already typed text or attached their own images.
+
+**Rejected.** A silent `comments.saveDraft(anchor, { draft, images })` method (lets an untrusted
+page upload to server storage and smuggle unreviewed drafts/images into a batch review without host
+confirmation); a Raft-specific `asDraft` UI button hint in the host-agnostic Porthole contract;
+accepting SVG or trusting `Blob.type`.
+
+**Tested.** `test/runtime.test.ts` (P162: all 4 types verified by magic bytes, macOS `U+202F` file
+name, `[]` omitted, images without text, `>4` / `>10 MiB` → `too_large`, SVG/HTML/truncated
+WebP/empty/bad base64/sparse/bad name → `invalid`, zero handler calls); `leak/served/runtime.spec.ts`
+(real-browser clicks with valid `File`/`Uint8Array`, disguised SVG-as-PNG, fake JPEG, non-array,
+non-blob, 5 images); negative control `comment-images` (disabling magic-byte sniffing fails the
+served probe); `types/runtime/v1/check.ts` and `defineRuntimeConformance`.

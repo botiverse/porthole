@@ -649,10 +649,10 @@ const RUNTIME_V0_16_0 = {
   // 'sha256-JGtLSvHHA6Jj2S0nYQMokrLVnEgHNZqt8FTdZjr/1B8=': since, draw() skips marks and held
   // highlights whose targets are hidden (display:none, visibility:hidden/collapse, opacity:0)
   // and redraws on attribute/transition/animation/form/hash changes so stacked slides never bleed
-  // marks across inactive layers. `use` and `legacy` are 0.15.0's.
+  // marks across inactive layers. `use` adds P162 comment draft images encoding; `legacy` is 0.15.0's.
   annotate: "'sha256-g8UXC7LrfZ/5vQ/u4s04F9dxx5vJEl9+GrVPM79aTXo='",
   find: "'sha256-NLUoejPE1efWJqyM2IR5DwbU0vnNoDzlwPhNpx4TOMA='",
-  use: "'sha256-TJx7YF/WvrHHkz8iTPfUfH6GNUEgES6O+0+igLRmyPQ='",
+  use: "'sha256-ZFMrgw3AMLk+6TQ0c1/uU+vg8mp+k+CtBVP5SYjI5lE='",
   legacy: "'sha256-ZEVJsezqV7n+Ho0m7Y92NYxAZqf8ynKq/rDdXrJUKp0='",
 };
 const RUNTIME_V0_14_16 = {
@@ -676,14 +676,12 @@ describe("the served shell runtime is 0.16.0's (0.15.2's, less a nested page's f
     expect(now).toEqual(RUNTIME_V0_16_0);
   });
 
-  it("which are not 0.14.16's: the shell's, annotations' and find's differ (P142, P143)", () => {
+  it("which are not 0.14.16's: the shell's, annotations', find's and use's differ (P142, P143, P162)", () => {
     expect(now.shell).not.toBe(RUNTIME_V0_14_16.shell);
     expect(now.annotate).not.toBe(RUNTIME_V0_14_16.annotate);
     expect(now.find).not.toBe(RUNTIME_V0_14_16.find);
-    expect({ use: now.use, legacy: now.legacy }).toEqual({
-      use: RUNTIME_V0_14_16.use,
-      legacy: RUNTIME_V0_14_16.legacy,
-    });
+    expect(now.use).not.toBe(RUNTIME_V0_14_16.use);
+    expect(now.legacy).toBe(RUNTIME_V0_14_16.legacy);
   });
 
   it("on the default path its P143 branches are there and inert: the plan names its hosts", async () => {
