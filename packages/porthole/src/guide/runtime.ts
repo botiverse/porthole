@@ -28,7 +28,7 @@ import { sizeWords } from "./limits.ts";
 /** How each method is called, as the manual writes it. */
 const CALLS: Readonly<Record<RuntimeCapabilityName, Readonly<Record<string, string>>>> = {
   user: { get: "user.get()" },
-  comments: { open: "comments.open({ name, label, quote }, { draft })" },
+  comments: { open: "comments.open({ name, label, quote }, { draft, images })" },
   clipboard: { copy: "clipboard.copy(text)" },
   links: { open: "links.open(url)" },
   downloads: { save: "downloads.save({ name, text | data })" },
@@ -61,7 +61,7 @@ const CALLS: Readonly<Record<RuntimeCapabilityName, Readonly<Record<string, stri
 const WHAT: Readonly<Partial<Record<CapabilityName, (config: PortholeConfig) => string>>> = {
   user: () => "who is viewing: { id, name, level }, as the app says",
   comments: () =>
-    "opens the app's comment composer at a place the page names (a stable name like slide-3 or refs/a.md#L12, a label, the quoted text), optionally starting with a draft (at most 2,000 characters of visible text, lines and tabs fine, no zero-width characters, joiners only between two letters (Persian's or Hindi's are fine; an emoji joined with U+200D is refused; ❤️ is fine), no bidi or tag characters, line or paragraph separators, or runs of blanks; e.g. a button's \"Approved\" or a checklist to fill in); the person edits and posts it in the app, or doesn't. True if it opened. Write-only: a page never reads comments, and never posts one",
+    "opens the app's comment composer at a place the page names (a stable name like slide-3 or refs/a.md#L12, a label, the quoted text), optionally starting with a draft (at most 2,000 characters of visible text, lines and tabs fine, no zero-width characters, joiners only between two letters (Persian's or Hindi's are fine; an emoji joined with U+200D is refused; ❤️ is fine), no bidi or tag characters, line or paragraph separators, or runs of blanks; e.g. a button's \"Approved\" or a checklist to fill in) and/or up to 4 images (PNG, JPEG, WebP or GIF, at most 10 MiB each, verified from their bytes, never SVG); the person sees every image, edits, keeps or drops them, and posts in the app, or doesn't. True if it opened. Write-only: a page never reads comments, and never uploads or posts one",
   copyText: () =>
     `copies text to the person's clipboard (at most ${MAX_COPY_CHARS.toLocaleString("en-US")} characters), and the app shows them what was copied; nothing else in the page can write the clipboard. True if copied`,
   openLink: () =>

@@ -723,6 +723,12 @@ export const CONTROLS: Readonly<Record<string, Control>> = {
       "a comment's draft is the host's to check: past the limit, holding what a person can't see, or not text, it opens no composer (P108)",
     ),
   },
+  "comment-images": {
+    specs: [RUNTIME],
+    fails: all(
+      "comment draft images are verified from their bytes on the host: SVG, non-blobs and >4 images open no composer (P162)",
+    ),
+  },
   // Two walls stand behind a script from /_blob/: the CSP and the type it is served as. Each
   // control alone takes one out; the CSP's probe fails only with both out.
   "blob-script": {

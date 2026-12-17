@@ -22,6 +22,12 @@ async function page(): Promise<void> {
   try {
     await (await porthole.use("comments"))?.open({ name: "slide-3" });
     await (await porthole.use("comments"))?.open("slide-4", { draft: "Approved" });
+    await (
+      await porthole.use("comments")
+    )?.open("slide-5", {
+      draft: "See attached",
+      images: [new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])])],
+    });
   } catch (error) {
     void (error as PortholeError).code;
   }

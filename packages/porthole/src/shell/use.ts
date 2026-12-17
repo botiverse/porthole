@@ -131,14 +131,50 @@ export const USE_RUNTIME = String.raw`
   const METHODS = {
     user: { get: () => call("user", "get", {}) },
     comments: {
-      // The draft goes as the page gave it, for the host to refuse what isn't text (P108): read
+      // The draft and images go as the page gave them, for the host to check (P108, P162): read
       // after the click's check, so a getter that throws is a rejection; options that aren't an
       // object send a null draft, refused.
       open: (anchor, options) =>
         clicked("comments", "comments.open") ||
         Promise.resolve().then(() => {
-          const draft = options === undefined || options === null ? undefined : typeof options === "object" ? options.draft : null;
-          return call("comments", "open", { anchor: typeof anchor === "string" ? { name: anchor } : record(anchor), ...(draft === undefined ? {} : { draft }) });
+          const validOptions = options === undefined || options === null ? null : typeof options === "object" ? options : false;
+          const draft = validOptions === null ? undefined : validOptions === false ? null : validOptions.draft;
+          const rawImages = validOptions && typeof validOptions === "object" ? validOptions.images : undefined;
+          const baseArgs = { anchor: typeof anchor === "string" ? { name: anchor } : record(anchor), ...(draft === undefined ? {} : { draft }) };
+          if (rawImages === undefined) {
+            return call("comments", "open", baseArgs);
+          }
+          if (!Array.isArray(rawImages)) {
+            return call("comments", "open", Object.assign(baseArgs, { images: null }));
+          }
+          if (rawImages.length > 4) {
+            return call("comments", "open", Object.assign(baseArgs, { images: [null, null, null, null, null] }));
+          }
+          const reads = [];
+          for (let index = 0; index < rawImages.length; index += 1) {
+            if (!(index in rawImages)) {
+              reads.push(Promise.resolve(null));
+              continue;
+            }
+            const each = rawImages[index];
+            const size =
+              NativeBlob !== null && each instanceof NativeBlob
+                ? each.size
+                : each instanceof NativeArrayBuffer || ArrayBuffer.isView(each)
+                  ? each.byteLength
+                  : null;
+            if (size !== null && size > 10485760) {
+              return Promise.reject(coded("too_large", "This is too large."));
+            }
+            const bytes = bytesOf(each);
+            if (bytes === null) {
+              reads.push(Promise.resolve(null));
+            } else {
+              const name = each && typeof each.name === "string" && each.name.trim() !== "" ? each.name : undefined;
+              reads.push(bytes.then((data) => (name === undefined ? { base64: base64Of(data) } : { base64: base64Of(data), name })));
+            }
+          }
+          return Promise.all(reads).then((images) => call("comments", "open", Object.assign(baseArgs, { images })));
         }),
     },
     clipboard: { copy: (text) => clicked("copyText", "clipboard.copy") || call("clipboard", "copy", { text: String(text) }) },

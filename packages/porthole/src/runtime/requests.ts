@@ -61,6 +61,127 @@ export interface CommentAnchor {
   readonly quote?: string;
 }
 
+/** The most images one `comments.open` call may carry (P162). */
+export const MAX_COMMENT_IMAGES = 4;
+/** The largest image one `comments.open` call may carry, in bytes (10 MiB, P162). */
+export const MAX_COMMENT_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_COMMENT_IMAGE_BASE64_CHARS = Math.ceil(MAX_COMMENT_IMAGE_BYTES / 3) * 4;
+
+/** Image types `comments.open` may carry, verified from magic bytes alone (never SVG, P162). */
+export const COMMENT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export type CommentImageType = (typeof COMMENT_IMAGE_TYPES)[number];
+
+/** One verified image carried by `comments.open` (P162): local to the composer until the person acts. */
+export interface CommentImage {
+  /** Verified MIME type sniffed from the image's magic bytes, never the page's declared type. */
+  readonly type: CommentImageType;
+  /** Decoded image bytes (1..10 MiB). */
+  readonly bytes: Uint8Array;
+  /** Optional sanitized file name, if the page handed a File with one. */
+  readonly name?: string;
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+/**
+ * The comment image type of these bytes by their magic bytes alone (PNG, JPEG, WebP, GIF), or null
+ * for anything else (SVG, HTML, arbitrary bytes).
+ */
+export function commentImageTypeOf(bytes: Uint8Array): CommentImageType | null {
+  const startsWith = (signature: readonly number[], at = 0): boolean =>
+    bytes.length >= at + signature.length &&
+    signature.every((byte, index) => bytes[at + index] === byte);
+  const ascii = (text: string, at = 0): boolean =>
+    bytes.length >= at + text.length &&
+    Array.from(text, (char) => char.charCodeAt(0)).every(
+      (byte, index) => bytes[at + index] === byte,
+    );
+  if (startsWith(PNG_SIGNATURE)) {
+    return "image/png";
+  }
+  if (startsWith([0xff, 0xd8, 0xff])) {
+    return "image/jpeg";
+  }
+  if (ascii("GIF87a") || ascii("GIF89a")) {
+    return "image/gif";
+  }
+  if (ascii("RIFF") && ascii("WEBP", 8)) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function decodeBase64(text: string): Uint8Array | null {
+  try {
+    const raw = atob(text);
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) {
+      bytes[index] = raw.charCodeAt(index);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+const commentImageName = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.trim() !== "" &&
+  value.length <= 255 &&
+  value.isWellFormed() &&
+  !/[/\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+
+function parseCommentImages(raw: unknown): Parsed<readonly CommentImage[]> {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  if (raw.length > MAX_COMMENT_IMAGES) {
+    return "too_large";
+  }
+  const out: CommentImage[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    if (!(index in raw)) {
+      return null;
+    }
+    const item = raw[index];
+    if (!isRecord(item)) {
+      return null;
+    }
+    if (item.name !== undefined && !commentImageName(item.name)) {
+      return null;
+    }
+    if (typeof item.base64 !== "string") {
+      return null;
+    }
+    if (item.base64.length > MAX_COMMENT_IMAGE_BASE64_CHARS) {
+      return "too_large";
+    }
+    const size = base64Bytes(item.base64);
+    if (size === null || size === 0) {
+      return null;
+    }
+    if (size > MAX_COMMENT_IMAGE_BYTES) {
+      return "too_large";
+    }
+    // Sniff magic bytes on the first 12 decoded bytes (16 base64 chars) before decoding the whole image.
+    const head = decodeBase64(item.base64.slice(0, Math.min(16, item.base64.length)));
+    const type = head === null ? null : commentImageTypeOf(head);
+    if (type === null) {
+      return null;
+    }
+    const bytes = decodeBase64(item.base64);
+    if (bytes === null || bytes.length !== size) {
+      return null;
+    }
+    out.push({
+      type,
+      bytes,
+      ...(item.name === undefined ? {} : { name: item.name }),
+    });
+  }
+  return out;
+}
+
 export interface CommentRequest {
   readonly anchor: CommentAnchor;
   /**
@@ -68,6 +189,12 @@ export interface CommentRequest {
    * that the person edits and posts themselves, or doesn't. Never posted by the host on its own.
    */
   readonly draft?: string;
+  /**
+   * Verified local images to start the person's comment with (P162): at most 4 (PNG, JPEG, WebP or
+   * GIF, up to 10 MiB each). Shown in full in the host's composer and uploaded/posted only after
+   * the person acts.
+   */
+  readonly images?: readonly CommentImage[];
 }
 
 /** Characters that draw as a blank: spaces of every kind, tabs, new lines, the braille blank. */
@@ -107,7 +234,7 @@ const shownText = (value: unknown, max: number): string | null => {
   return BLANK.test(seen) ? null : seen;
 };
 
-export function parseCommentRequest(args: unknown): CommentRequest | null {
+export function parseCommentRequest(args: unknown): Parsed<CommentRequest> {
   const anchor = isRecord(args) ? args.anchor : undefined;
   if (!isRecord(anchor) || !shortText(anchor.name, 256)) {
     return null;
@@ -118,6 +245,17 @@ export function parseCommentRequest(args: unknown): CommentRequest | null {
   if (label === null || quote === null || (draft !== undefined && !draftText(draft))) {
     return null;
   }
+  const rawImages = isRecord(args) ? args.images : undefined;
+  let images: readonly CommentImage[] | undefined;
+  if (rawImages !== undefined) {
+    const parsedImages = parseCommentImages(rawImages);
+    if (parsedImages === null || parsedImages === "too_large") {
+      return parsedImages;
+    }
+    if (parsedImages.length > 0) {
+      images = parsedImages;
+    }
+  }
   return {
     anchor: {
       name: anchor.name,
@@ -125,6 +263,7 @@ export function parseCommentRequest(args: unknown): CommentRequest | null {
       ...(quote === undefined ? {} : { quote }),
     },
     ...(draft === undefined ? {} : { draft }),
+    ...(images === undefined ? {} : { images }),
   };
 }
 

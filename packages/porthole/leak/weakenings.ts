@@ -666,6 +666,14 @@ export const WEAKENINGS: Readonly<Record<string, readonly Edit[] | "embedder-csp
       replace: "false",
     },
   ],
+  // Comment images accepted without magic-byte sniffing (P162): disguised SVG/HTML passes as PNG.
+  "comment-images": [
+    {
+      file: REQUESTS,
+      find: "const type = head === null ? null : commentImageTypeOf(head);",
+      replace: 'const type = "image/png" as const;',
+    },
+  ],
   // Who may say how loading went (P124, P125), one control per rule.
   // A served display's own content is believed again: any status from a frame that isn't nested.
   "content-status": [
