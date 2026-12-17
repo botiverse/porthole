@@ -4,6 +4,11 @@
 section); the reasons for every change are in [docs/DECISIONS.md](docs/DECISIONS.md), by the
 P-numbers below.
 
+## 0.25.0
+
+- **Verified image attachments in `comments.open(anchor, { draft, images })`** (P162, #184). Extends `PortholeCommentOptions` with optional `images?: readonly (Blob | ArrayBuffer | ArrayBufferView)[]` (at most 4 images, at most 10 MiB each). The shell encodes image bytes after the click activation check (rejecting oversized blobs before allocation), and the host bridge verifies count, encoded size, file name safety, and magic bytes (`commentImageTypeOf`) admitting only PNG, JPEG, WebP, and GIF (refusing SVG, HTML, and arbitrary bytes regardless of the page's declared MIME type) before delivering `{ type, bytes: Uint8Array, name? }` to the host handler. Adds negative control `comment-images`, served browser probe, conformance coverage, and re-exports `MAX_COMMENT_IMAGES`, `MAX_COMMENT_IMAGE_BYTES`, `COMMENT_IMAGE_TYPES`, `commentImageTypeOf`, `CommentImage`, and `CommentImageType`.
+- **For a host:** `CommentRequest` gains optional `images?: readonly CommentImage[]`. Keep page-supplied images local in the armed `fromPage` composer (build previews as typed `Blob`s shown only in `<img>`, never linked or opened as documents), show all 1–4 thumbnails visibly with remove buttons, upload them only after the person explicitly confirms Send / Save Draft (re-validating bytes on the server), and never overwrite a composer holding the person's own text or images. `USE_RUNTIME` changed (its pinned hash, P145); `shell`, `annotate`, `find`, and `legacy` are unchanged.
+
 ## 0.24.2
 
 - **Safari / iOS < 16.4 compatibility in `bridge/unseen` and post-build lookbehind guard** (#182). Replaces all regex lookbehinds in `src/bridge/unseen.ts` (`EMOJI_PARTS`, `SHAPING_JOINERS`, `EMOJI_SELECTORS`, `LETTER_JOINERS`) with per-code-point neighbor predicates so importing Porthole on Safari / iOS before 16.4 no longer fails with a module-wide `SyntaxError`. Tests `UNSEEN_ONE` anchored one code point at a time over `Array.from(text)` so WebKit before Safari 16.4 does not retry unanchored `/u` searches at the trailing surrogate of astral emoji (`\p{Cs}`). Adds `scripts/check-no-lookbehind.ts` to the build and `test:bundle`, rejecting regex lookbehinds in emitted `dist/**/*.js`, embedded browser scripts, and bundled entry outputs.
